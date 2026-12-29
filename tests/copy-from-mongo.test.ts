@@ -176,6 +176,44 @@ describe.skipIf(!URI)("copy from MongoDB", () => {
     expect(await count(submissions)).toBe(0);
   });
 
+  it("writes in batches: many documents hold few locks, and a bad one is left out alone", async () => {
+    const customer = (i: number, over = {}) => ({ _id: new ObjectId(), partnerMkId: `p${i}`, name: `Shop ${i}`, emails: [], mkSyncedAt: at("2026-08-01"), lastSeenInMk: at("2026-08-01"), ...stamps, ...over });
+    const docs = Array.from({ length: 1050 }, (_, i) => customer(i));
+    const bad = [40, 41, 730].map((i) => (docs[i] = customer(i, { partnerMkId: "p0" }))); // p0 is taken
+    await mongo.collection("mkcustomers").insertMany(docs);
+    let most = 0;
+    let running = true;
+    const watch = (async () => {
+      while (running) {
+        const [{ n }] = await getSql()`SELECT count(*)::int AS n FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE l.locktype = 'transactionid' AND a.datname = current_database()`;
+        most = Math.max(most, n);
+      }
+    })();
+    const r = await copyFromMongo(mongo, sql, { dryRun: true }).finally(() => (running = false));
+    await watch;
+    const c = r.collections.find((x) => x.collection === "mkcustomers")!;
+    expect(c).toMatchObject({ documents: 1050, rows: 1047, written: 1047, keptNewer: 0, different: [] });
+    expect(c.rejected.map((x) => x.id)).toEqual(bad.map((d) => String(d._id)));
+    expect(c.rejected[0].reason).toMatch(/^23505: /);
+    expect(most).toBeGreaterThan(1);
+    expect(most).toBeLessThan(20);
+  });
+
+  it("a null where a text belongs is copied like a missing one", async () => {
+    await mongo.collection("preordersubmissions").insertOne({ ...oldSubmission, partnerEmail: null });
+    await mongo.collection("preorderaccesses").insertOne({ _id: new ObjectId(), campaignId, partnerMkId: "p1", partnerName: "Surf Shop", partnerEmail: null, ...stamps });
+    const r = await copyFromMongo(mongo, sql, { dryRun: false });
+    expect(r.ok, report(r, { dryRun: false })).toBe(true);
+    expect((await get(submissions, String(oldSubmission._id))).partnerEmail).toBeUndefined();
+  });
+
+  it("a preorder without the published field stays without it, and reads as not published", async () => {
+    await mongo.collection("preordersubmissions").insertMany([oldSubmission, { ...newSubmission, resultPublishedToCustomer: false }]);
+    expect((await copyFromMongo(mongo, sql, { dryRun: false })).ok).toBe(true);
+    expect(await sql`SELECT result_published_to_customer AS v FROM preorder_submissions ORDER BY seq`).toMatchObject([{ v: null }, { v: false }]);
+    expect((await get(submissions, String(oldSubmission._id))).resultPublishedToCustomer).toBe(false);
+  });
+
   it("rows that are only in Postgres fail the check", async () => {
     await getSql()`INSERT INTO vat_settings (id, key, created_at, updated_at) VALUES ('x', 'vat', now(), now())`;
     const r = await copyFromMongo(mongo, sql, { dryRun: false });
@@ -207,5 +245,5 @@ it("the copy contains no code that could send a message or place an order", () =
   };
   visit(path.join(dir, "scripts/copy-from-mongo/index.ts"));
   const files = [...seen].map((f) => f.replace(`${dir}/`, "")).sort();
-  expect(files.filter((f) => !f.startsWith("models/"))).toEqual(["lib/db.ts", "lib/schema.ts", "lib/table.ts", "mongodb", "node:crypto", "node:util", "postgres", "scripts/copy-from-mongo/copy.ts", "scripts/copy-from-mongo/index.ts"]);
+  expect(files.filter((f) => !f.startsWith("models/"))).toEqual(["lib/db.ts", "lib/schema.ts", "lib/table.ts", "mongodb", "node:crypto", "node:net", "node:util", "postgres", "scripts/copy-from-mongo/copy.ts", "scripts/copy-from-mongo/index.ts"]);
 });

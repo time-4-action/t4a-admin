@@ -224,16 +224,16 @@ describe("text Postgres cannot store as it is", () => {
 describe("migrations", () => {
   it("several processes booting together leave one schema, and a later boot changes nothing", async () => {
     const url = await createDatabase();
-    const pools = Array.from({ length: 5 }, () => connect(url, { max: 2 }));
-    const applied = await Promise.all(pools.map((sql) => migrate(sql)));
+    const applied = await Promise.all(Array.from({ length: 5 }, () => migrate(url)));
     expect(applied.filter((n) => n > 0)).toHaveLength(1);
-    expect(await migrate(pools[0])).toBe(0);
-    const tables = await pools[0]`SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1`;
+    expect(await migrate(url)).toBe(0);
+    const sql = connect(url, { max: 1 });
+    const tables = await sql`SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1`;
     // Not the chat app's tables: those are t4a-chat's.
     expect(tables.map((t) => t.tablename)).toEqual([
       "builder_presets", "mk_customer_sync_state", "mk_customers", "portal_agents", "preorder_access", "preorder_campaigns", "preorder_submissions", "schema_migrations", "vat_settings",
     ]);
-    await Promise.all(pools.map((p) => p.end()));
+    await sql.end();
     await dropDatabase(url);
   });
 });

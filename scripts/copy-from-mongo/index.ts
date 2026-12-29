@@ -3,7 +3,7 @@
 //   DATABASE_URL  the new one
 // Exit code 0 when every document is in Postgres, 1 when not (nothing is written then).
 import { MongoClient } from "mongodb";
-import { connect } from "@/lib/db";
+import { connect, errorText } from "@/lib/db";
 import { copyFromMongo, report } from "./copy";
 
 async function main(): Promise<number> {
@@ -16,7 +16,7 @@ async function main(): Promise<number> {
     return 2;
   }
   const mongo = new MongoClient(MONGODB_URI, { serverSelectionTimeoutMS: 10_000 });
-  const sql = connect(DATABASE_URL, { max: 1 });
+  const sql = connect(DATABASE_URL, { max: 1, statementSeconds: 600 });
   try {
     await mongo.connect();
     const result = await copyFromMongo(mongo.db(), sql, { dryRun });
@@ -31,7 +31,7 @@ async function main(): Promise<number> {
 main().then(
   (code) => (process.exitCode = code),
   (err) => {
-    console.error(err);
+    console.error(errorText(err));
     process.exitCode = 1;
   },
 );

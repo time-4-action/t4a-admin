@@ -13,7 +13,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Db, Document } from "mongodb";
 import type postgres from "postgres";
-import { applyMigrations } from "@/lib/db";
+import { applyMigrations, errorText } from "@/lib/db";
 import { castFields, type Fields, type Issue } from "@/lib/schema";
 import { builderPresets } from "@/models/builder-preset";
 import { mkCustomers, mkCustomerSyncState } from "@/models/mk-customer";
@@ -51,6 +51,10 @@ const CHAT_COLLECTIONS = ["conversations", "userusages", "userlimits"];
 // Columns that cannot be NULL and have no default: what a document without the field gets.
 const EMPTY_TEXT = new Set(["title", "name", "partnerName", "builder", "userId", "currency"]);
 const DATES_FROM_UPDATED = new Set(["mkSyncedAt", "lastSeenInMk"]);
+
+// Read as false when missing, but stored as missing: showing or hiding the orders of a whole
+// campaign takes the preorders where this is false or true, never one without the field.
+const STAYS_UNSET = ["resultPublishedToCustomer"];
 
 export type CollectionResult = {
   collection: string;
@@ -97,21 +101,18 @@ async function copyCollection(mongo: Db, tx: postgres.TransactionSql, collection
     collection, table: table.name, documents: 0, rows: 0, written: 0, keptNewer: 0, rejected: [], different: [], extra: [], notes: new Map(),
   };
   const ids: string[] = [];
+  const batch: Item[] = [];
   for await (const doc of mongo.collection(collection).find({}).sort({ _id: 1 })) {
     r.documents++;
     const id = String(doc._id);
     ids.push(id);
     const { values, problems } = toValues(table.fields, doc);
+    const unset = STAYS_UNSET.filter((k) => k in table.fields && doc[k] == null);
     for (const p of problems) r.notes.set(p, [...(r.notes.get(p) ?? []), id]);
-    try {
-      // A savepoint: one document that cannot be stored must not end the whole run.
-      const outcome = await tx.savepoint((sp) => write(sp, table, id, values));
-      r[outcome === "kept" ? "keptNewer" : "written"]++;
-      if (outcome === "different") r.different.push(id);
-    } catch (err) {
-      r.rejected.push({ id, reason: err instanceof Error ? err.message : String(err) });
-    }
+    batch.push({ id, values, unset });
+    if (batch.length === BATCH) await writeBatch(tx, table, batch.splice(0), r);
   }
+  await writeBatch(tx, table, batch, r);
   // Counted again on both sides, not taken from the loop.
   r.documents = await mongo.collection(collection).countDocuments();
   const [{ n }] = await tx<{ n: number }[]>`SELECT count(*)::int AS n FROM ${tx(table.name)} WHERE id = ANY(${ids})`;
@@ -120,9 +121,41 @@ async function copyCollection(mongo: Db, tx: postgres.TransactionSql, collection
   return r;
 }
 
-async function write(tx: postgres.TransactionSql, table: AnyTable, id: string, values: Row): Promise<"written" | "different" | "kept"> {
+type Item = { id: string; values: Row; unset: string[] };
+const BATCH = 100;
+
+// One savepoint for the batch: each one holds a lock until the end of the transaction, and
+// the lock table is shared by every database on the server. A document that cannot be
+// stored must not end the run: the batch is rolled back and written again without it.
+async function writeBatch(tx: postgres.TransactionSql, table: AnyTable, batch: Item[], r: CollectionResult): Promise<void> {
+  let items = batch;
+  while (items.length) {
+    let current: Item | null = null;
+    try {
+      const outcomes = await tx.savepoint(async (sp) => {
+        const done: Awaited<ReturnType<typeof write>>[] = [];
+        for (current of items) done.push(await write(sp, table, current));
+        return done;
+      });
+      outcomes.forEach((outcome, i) => {
+        r[outcome === "kept" ? "keptNewer" : "written"]++;
+        if (outcome === "different") r.different.push(items[i].id);
+      });
+      return;
+    } catch (err) {
+      const failed = current as Item | null;
+      if (!failed || lostConnection(err)) throw err;
+      r.rejected.push({ id: failed.id, reason: errorText(err) });
+      items = items.filter((x) => x !== failed);
+    }
+  }
+}
+
+const lostConnection = (err: unknown) => /^(CONNECTION_|E[A-Z]+$|57P0)/.test(String((err as { code?: unknown })?.code ?? ""));
+
+async function write(tx: postgres.TransactionSql, table: AnyTable, { id, values, unset }: Item): Promise<"written" | "different" | "kept"> {
   // Every column, so that running it again also clears a value that is gone.
-  const all = Object.fromEntries([...Object.keys(table.fields), "createdAt", "updatedAt"].map((k) => [k, values[k] ?? null]));
+  const all = Object.fromEntries([...Object.keys(table.fields), "createdAt", "updatedAt"].map((k) => [k, unset.includes(k) ? null : (values[k] ?? null)]));
   const columns = { ...table.columns(tx, all) } as never;
   const [row] = await tx`
     INSERT INTO ${tx(table.name)} ${tx({ id, ...(columns as object) } as never)}
@@ -131,7 +164,8 @@ async function write(tx: postgres.TransactionSql, table: AnyTable, id: string, v
   if (!row) return "kept";
   const { _id, ...stored } = table.fromRow(row) as { _id: string };
   void _id;
-  const plain = (v: unknown) => JSON.parse(JSON.stringify(v)); // key order does not matter
+  // Key order does not matter, and a null in a column of its own is read as an absent field.
+  const plain = (v: object) => Object.fromEntries(Object.entries(JSON.parse(JSON.stringify(v))).filter(([, x]) => x !== null));
   return isDeepStrictEqual(plain(stored), plain(values)) ? "written" : "different";
 }
 

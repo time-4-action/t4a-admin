@@ -13,10 +13,10 @@
 // variable is unset or the database does not answer; `chatOrNull` turns that into null.
 import "server-only";
 import type postgres from "postgres";
-import { connect } from "@/lib/db";
+import { connect, errorText } from "@/lib/db";
 
 export class ChatUnavailable extends Error {
-  constructor(cause?: unknown) {
+  constructor(cause: string) {
     super("The chat database is not available", { cause });
     this.name = "ChatUnavailable";
   }
@@ -31,7 +31,7 @@ function chatSql(): postgres.Sql {
   if (!url) throw new ChatUnavailable("CHAT_DATABASE_URL is not set");
   if (globalForChat._t4aChatSql?.url !== url) {
     void globalForChat._t4aChatSql?.sql.end({ timeout: 1 });
-    globalForChat._t4aChatSql = { url, sql: connect(url, { max: 5, connect_timeout: 5, backoff: () => 1 }) };
+    globalForChat._t4aChatSql = { url, sql: connect(url, { max: 5 }) };
   }
   return globalForChat._t4aChatSql.sql;
 }
@@ -47,8 +47,8 @@ async function run<T>(work: (sql: postgres.Sql) => Promise<T>): Promise<T> {
     return await work(chatSql());
   } catch (err) {
     if (err instanceof ChatUnavailable) throw err;
-    console.error("[chat-db]", err);
-    throw new ChatUnavailable(err);
+    console.error("[chat-db]", errorText(err));
+    throw new ChatUnavailable(errorText(err));
   }
 }
 
@@ -61,9 +61,14 @@ export async function chatOrNull<T>(work: Promise<T>): Promise<T | null> {
   }
 }
 
-/** Refuse early, before a change elsewhere that has to go together with one here. */
-export async function assertChatAvailable(): Promise<void> {
-  await run((sql) => sql`SELECT 1 FROM user_limits LIMIT 1`);
+/** Refuse early, before the user is deleted elsewhere: purgeChatUser needs the database and these rights. */
+export async function assertChatPurgeable(): Promise<void> {
+  await run(async (sql) => {
+    const missing = await sql<{ name: string }[]>`
+      SELECT name FROM unnest(ARRAY['conversations', 'user_usage', 'user_limits']) AS name
+      WHERE NOT (has_table_privilege(name, 'SELECT') AND has_table_privilege(name, 'DELETE'))`;
+    if (missing.length) throw new Error(`no right to delete from ${missing.map((m) => m.name).join(", ")}`);
+  });
 }
 
 export type ChatUsage = {

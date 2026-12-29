@@ -1,4 +1,4 @@
-import { assertChatAvailable, CHAT_UNAVAILABLE, ChatUnavailable, purgeChatUser } from "@/lib/chat-db";
+import { assertChatPurgeable, CHAT_UNAVAILABLE, ChatUnavailable, purgeChatUser } from "@/lib/chat-db";
 import { getMgmtClient } from "@/lib/mgmt";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
 import { NextRequest, NextResponse } from "next/server";
@@ -54,11 +54,11 @@ export async function DELETE(req: NextRequest) {
   const userId = decodeURIComponent(segments[segments.length - 1]);
   const mgmt = getMgmtClient();
 
-  // The AI data lives in the chat app's database. Check it answers before the user is
-  // gone: afterwards there is no page left to ask for the purge again.
+  // The AI data lives in the chat app's database. Check that it can be deleted before the
+  // user is gone: afterwards there is no page left to ask for the purge again.
   if (purge) {
     try {
-      await assertChatAvailable();
+      await assertChatPurgeable();
     } catch (err) {
       if (err instanceof ChatUnavailable) {
         return NextResponse.json({ ...CHAT_UNAVAILABLE, error: "The chat app's data cannot be deleted right now. Nothing was deleted." }, { status: 503 });

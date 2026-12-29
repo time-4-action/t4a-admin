@@ -1,5 +1,6 @@
 // lib/db.ts — the app's own Postgres database (DATABASE_URL): connection and schema.
 import { randomBytes } from "node:crypto";
+import net from "node:net";
 import postgres from "postgres";
 import { cleanText } from "@/lib/schema";
 
@@ -11,9 +12,13 @@ const globalForDb = globalThis as unknown as { _t4aSql?: postgres.Sql };
 
 export function getSql(): postgres.Sql {
   if (globalForDb._t4aSql) return globalForDb._t4aSql;
+  return (globalForDb._t4aSql = connect(databaseUrl(), { max: 10 }));
+}
+
+function databaseUrl(): string {
   const url = process.env.DATABASE_URL;
   if (!url) throw new Error("DATABASE_URL is not set");
-  return (globalForDb._t4aSql = connect(url, { max: 10 }));
+  return url;
 }
 
 export async function closeSql(): Promise<void> {
@@ -22,18 +27,45 @@ export async function closeSql(): Promise<void> {
   await sql?.end({ timeout: 5 });
 }
 
-export function connect(url: string, options: postgres.Options<Record<string, postgres.PostgresType>> = {}): postgres.Sql {
+type ConnectOptions = postgres.Options<Record<string, postgres.PostgresType>> & {
+  /** Postgres ends a statement that takes longer. */
+  statementSeconds?: number;
+};
+
+// A request must fail in seconds, not hang, when the database does not answer: a new
+// connection gets 5 s and a statement 10 s. A server that is frozen cannot end the
+// statement itself, so a connection that stays silent 5 s longer is dropped here. Unused
+// connections are closed before that (idle_timeout).
+export function connect(url: string, { statementSeconds = 10, ...options }: ConnectOptions = {}): postgres.Sql {
   return postgres(url, {
-    idle_timeout: 60,
-    connect_timeout: 10,
-    connection: { TimeZone: "UTC" },
+    idle_timeout: statementSeconds,
+    connect_timeout: 5,
+    backoff: () => 1, // seconds before a lost connection is tried again
+    connection: { TimeZone: "UTC", statement_timeout: statementSeconds * 1000 },
+    socket: (o: { host: string[]; port: number[]; path: string | false }) => openSocket(o, statementSeconds + 5),
     onnotice: () => {},
     // Columns are snake_case, everything in the code is camelCase (keys inside jsonb
     // are stored as they are).
     transform: { column: { from: postgres.toCamel, to: postgres.fromCamel } },
     types: { text: { to: 25, from: [25], serialize: (v: unknown) => cleanText(String(v)), parse: (v: string) => v } },
     ...options,
-  }) as postgres.Sql;
+  } as postgres.Options<Record<string, postgres.PostgresType>>) as postgres.Sql;
+}
+
+function openSocket(o: { host: string[]; port: number[]; path: string | false }, silentSeconds: number): net.Socket {
+  const at = o.path ? { path: o.path } : { host: o.host[0], port: o.port[0] };
+  const socket = net.connect(at);
+  socket.setTimeout(silentSeconds * 1000, () => {
+    socket.destroy(Object.assign(new Error(`The database did not answer for ${silentSeconds} s`), { code: "ETIMEDOUT" }));
+  });
+  return Object.assign(socket, at);
+}
+
+/** An error for the log: code and message only. The rest can hold the values of a query. */
+export function errorText(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const { code } = err as { code?: unknown };
+  return code ? `${code}: ${err.message}` : err.message;
 }
 
 /** A value for a json / jsonb column; null and undefined become SQL NULL. */
@@ -199,7 +231,7 @@ const MIGRATIONS: string[] = [
     mk_sales_order               jsonb,
     mk_order                     jsonb,
     mk_sales_order_history       jsonb NOT NULL DEFAULT '[]',
-    result_published_to_customer boolean NOT NULL DEFAULT false,
+    result_published_to_customer boolean DEFAULT false, -- NULL: from before the field existed
     result_published_at          timestamptz,
     result_published_by          text,
     published_hash               text,
@@ -216,8 +248,14 @@ const MIGRATIONS: string[] = [
 
 // Bring the schema up to date. Safe when two processes boot at once: the second waits
 // for the lock and finds nothing left to do.
-export async function migrate(sql: postgres.Sql = getSql()): Promise<number> {
-  return (await sql.begin(applyMigrations)) as number;
+export async function migrate(url = databaseUrl()): Promise<number> {
+  // On a connection of its own: a migration, or the wait for another server's, may take long.
+  const sql = connect(url, { max: 1, statementSeconds: 300 });
+  try {
+    return (await sql.begin(applyMigrations)) as number;
+  } finally {
+    await sql.end({ timeout: 5 });
+  }
 }
 
 /** The migrations inside a transaction the caller holds; returns how many were applied. */

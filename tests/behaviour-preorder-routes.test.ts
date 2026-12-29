@@ -22,6 +22,7 @@ vi.mock("@/lib/metakocka", async (importOriginal) => ({
 }));
 
 import { NextRequest } from "next/server";
+import { getSql } from "@/lib/db";
 import { startDb, stopDb, clearDb } from "./helpers/db";
 import { seedAccess, seedCampaign, seedCustomer, seedSubmission } from "./helpers/seed";
 import { baseCampaign } from "./helpers/fixtures";
@@ -34,6 +35,7 @@ import * as invite from "@/app/api/admin/preorder/campaigns/[id]/invite/route";
 import * as campaignSubs from "@/app/api/admin/preorder/campaigns/[id]/submissions/route";
 import * as campaignCustomers from "@/app/api/admin/preorder/campaigns/[id]/customers/route";
 import * as geo from "@/app/api/admin/preorder/campaigns/[id]/customers/geo/route";
+import * as publishAll from "@/app/api/admin/preorder/campaigns/[id]/submissions/publish/route";
 import * as adminSub from "@/app/api/admin/preorder/submissions/[id]/route";
 import * as portalCampaigns from "@/app/api/portal/preorder/campaigns/route";
 import * as portalCampaign from "@/app/api/portal/preorder/campaigns/[id]/route";
@@ -237,6 +239,22 @@ describe("admin submissions", () => {
     expect((await json(await adminSub.DELETE(at(), ctx(s)))).body).toEqual({ ok: true });
     expect((await json(await adminSub.DELETE(at(), ctx(s)))).status).toBe(404);
     expect((await p({ status: "draft" })).status).toBe(404);
+  });
+});
+
+describe("showing or hiding the orders of a whole campaign", () => {
+  it("takes the preorders in the other state, no drafts and none from before the field", async () => {
+    const id = await open();
+    const sub = (partnerMkId: string, status: string, resultPublishedToCustomer: boolean) =>
+      seedSubmission({ campaignId: id, partnerMkId, partnerName: partnerMkId, status, resultPublishedToCustomer } as never);
+    await sub("hidden", "submitted", false);
+    await sub("shown", "submitted", true);
+    await sub("draft", "draft", false);
+    const old = await sub("old", "submitted", false);
+    await getSql()`UPDATE preorder_submissions SET result_published_to_customer = NULL WHERE id = ${old}`;
+    const run = async (published: boolean) => (await json(await publishAll.POST(post({ published }), ctx(id)))).body;
+    expect(await run(true)).toMatchObject({ total: 1, skipped: [{ partnerName: "hidden" }] });
+    expect(await run(false)).toMatchObject({ total: 1, skipped: [{ partnerName: "shown" }] });
   });
 });
 

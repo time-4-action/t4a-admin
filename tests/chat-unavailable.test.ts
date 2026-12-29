@@ -1,5 +1,6 @@
 // The chat app's database is optional: unset, unreachable or not set up yet, the rest
 // works and the AI routes say so instead of showing zeros.
+import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({ deleted: [] as string[] }));
@@ -78,5 +79,28 @@ describe.each([
 
   it("the app's own database is not affected", async () => {
     expect(await getSql()`SELECT count(*)::int AS n FROM preorder_campaigns`).toMatchObject([{ n: 0 }]);
+  });
+});
+
+describe("the chat database without the right to delete", () => {
+  it("deleting a user with their data is refused before anything is deleted", async () => {
+    const role = `t4a_read_${randomBytes(4).toString("hex")}`;
+    const sql = getSql();
+    const url = new URL(process.env.DATABASE_URL!);
+    await sql.unsafe(`CREATE ROLE ${role} LOGIN PASSWORD 'read'; GRANT USAGE ON SCHEMA public TO ${role};
+      GRANT SELECT, DELETE ON conversations, user_usage TO ${role}; GRANT SELECT, INSERT, UPDATE ON user_limits TO ${role}`);
+    url.username = role;
+    url.password = "read";
+    process.env.CHAT_DATABASE_URL = url.href;
+    try {
+      expect((await user.DELETE(req("DELETE", { purge: true }))).status).toBe(503);
+      expect(h.deleted).toEqual([]);
+      await sql.unsafe(`GRANT DELETE ON user_limits TO ${role}`);
+      expect((await user.DELETE(req("DELETE", { purge: true }))).status).toBe(200);
+      expect(h.deleted).toEqual(["auth0|1"]);
+    } finally {
+      await closeChatSql();
+      await sql.unsafe(`DROP OWNED BY ${role}; DROP ROLE ${role}`);
+    }
   });
 });
