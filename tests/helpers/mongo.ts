@@ -8,10 +8,15 @@ import "@/lib/mongodb"; // declares the global used by connectDB()
 let server: MongoMemoryServer | null = null;
 
 export async function startMongo(): Promise<void> {
-  server = await MongoMemoryServer.create();
+  // MONGO_TEST_URI: a running server, for machines whose CPU cannot run MongoDB 5+.
+  const external = process.env.MONGO_TEST_URI;
+  if (!external) server = await MongoMemoryServer.create();
   // Fail fast if the in-memory mongod goes away (e.g. killed under memory
   // pressure): without this every remaining query waits the 30 s default.
-  const conn = await mongoose.connect(server.getUri(), { dbName: "t4a-test", serverSelectionTimeoutMS: 5_000 });
+  const conn = await mongoose.connect(external ?? server!.getUri(), {
+    dbName: `t4a-test-${process.pid}-${Date.now()}`,
+    serverSelectionTimeoutMS: 5_000,
+  });
   // lib/mongodb.ts connectDB() short-circuits on this global.
   global._mongooseConn = conn;
   // Make sure unique indexes exist before the race tests run.
@@ -22,6 +27,7 @@ export async function startMongo(): Promise<void> {
 
 export async function stopMongo(): Promise<void> {
   global._mongooseConn = null;
+  if (mongoose.connection.db) await mongoose.connection.db.dropDatabase();
   await mongoose.disconnect();
   await server?.stop();
   server = null;
