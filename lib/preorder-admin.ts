@@ -17,13 +17,14 @@ import {
   registerSalesOrder,
   type RegisterResult,
   type SubmitActor,
+  unlockUnregistered,
 } from "@/lib/preorder-mk";
 import { repriceSubmission } from "@/lib/preorder-submit";
 import { getMkCustomer } from "@/lib/mk-customers";
 import { getPartnerById } from "@/lib/metakocka";
 import { computeConfirmedTotals, type AllocationResult, type CampaignStatus, type LineStatus, type SubmissionStatus } from "@/types/preorder";
 import type { IPreorderCampaign } from "@/models/preorder-campaign";
-import { submissions, updateSubmission, type IPreorderSubmission } from "@/models/preorder-submission";
+import { submissions, type IPreorderSubmission } from "@/models/preorder-submission";
 
 export const CAMPAIGN_STATUSES: CampaignStatus[] = ["draft", "open", "closed"];
 const LINE_STATUSES: LineStatus[] = ["pending", "confirmed", "backorder", "cancelled"];
@@ -55,7 +56,8 @@ export type SubmissionPatchResult =
 
 //   • status changes ("draft" = unlock for the customer). Unlocking a submission that
 //     carries a Metakocka order requires `detachOrder` (the order is moved to history,
-//     optionally deleted in MK) and is refused while a registration is in flight.
+//     optionally deleted in MK) and is refused while a registration is in flight. After
+//     a registration that did not succeed the order is looked up in Metakocka first.
 //   • dismissUnlockRequest
 //   • legacy per-line fulfilment (confirmedQty / lineStatus) for old submissions.
 export async function patchSubmission(id: string, body: SubmissionPatch, actor: SubmitActor): Promise<SubmissionPatchResult> {
@@ -66,7 +68,6 @@ export async function patchSubmission(id: string, body: SubmissionPatch, actor: 
   if (body.status && SUB_STATUSES.includes(body.status)) {
     if (body.status === "draft" && doc.status !== "draft") {
       const hasOrder = !!doc.mkSalesOrder?.mkId;
-      const pending = doc.mkOrder?.state === "pending";
       if (hasOrder && !body.detachOrder) {
         return {
           ok: false,
@@ -74,7 +75,7 @@ export async function patchSubmission(id: string, body: SubmissionPatch, actor: 
           body: { error: "order-attached", message: "This preorder has a Metakocka order. Detach it to unlock.", countCode: doc.mkSalesOrder?.countCode },
         };
       }
-      if (hasOrder || pending) {
+      if (hasOrder) {
         // Moves the order to history (refuses while a registration is genuinely in flight).
         const res = await detachSalesOrder(doc, {
           deleteInMk: !!body.detachOrder?.deleteInMk,
@@ -83,8 +84,8 @@ export async function patchSubmission(id: string, body: SubmissionPatch, actor: 
         });
         if (!res.ok) return { ok: false, status: res.status, body: { error: "registering", message: res.error } };
       } else if (doc.mkOrder) {
-        // A failed registration with no order: just clear the sync state.
-        await updateSubmission(doc._id, { mkOrder: null });
+        const res = await unlockUnregistered(doc, actor);
+        if (!res.ok) return { ok: false, status: res.status, body: { error: res.error, message: res.message, countCode: res.countCode } };
       }
       const reloaded = await findSubmission(id);
       if (!reloaded) return { ok: false, status: 404, body: { error: "not found" } };

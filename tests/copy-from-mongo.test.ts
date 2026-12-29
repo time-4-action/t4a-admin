@@ -238,9 +238,14 @@ describe.skipIf(!URI)("copy from MongoDB", () => {
   });
 
   it("a preorder without the published field stays without it, and reads as not published", async () => {
-    await mongo.collection("preordersubmissions").insertMany([oldSubmission, { ...newSubmission, resultPublishedToCustomer: false }]);
-    expect((await copyFromMongo(mongo, sql, { dryRun: false })).ok).toBe(true);
-    expect(await sql`SELECT result_published_to_customer AS v FROM preorder_submissions ORDER BY seq`).toMatchObject([{ v: null }, { v: false }]);
+    await mongo.collection("preordersubmissions").insertMany([
+      oldSubmission,
+      { ...newSubmission, resultPublishedToCustomer: false },
+      { ...newSubmission, _id: new ObjectId(), seq: 3, resultPublishedToCustomer: null },
+    ]);
+    const r = await copyFromMongo(mongo, sql, { dryRun: false });
+    expect(r.ok, report(r, { dryRun: false })).toBe(true);
+    expect(await sql`SELECT result_published_to_customer AS v FROM preorder_submissions ORDER BY seq`).toMatchObject([{ v: null }, { v: false }, { v: null }]);
     expect((await get(submissions, String(oldSubmission._id))).resultPublishedToCustomer).toBe(false);
   });
 

@@ -37,6 +37,8 @@ function submitActor(a: AgentActor): SubmitActor {
 //   • unlock { note? } — only a submitted / confirmed preorder (409 otherwise). An
 //     attached MK order is detached (moved to history, NOT deleted in Metakocka),
 //     `note` is stored as the detach reason. 409 while a registration is in flight.
+//     After a failed registration Metakocka is asked first: 409 when it has the order
+//     after all (linked now, unlock again), 502 when it does not answer.
 //   • dismiss-unlock-request — 409 when there is no open request.
 // → 200 with the submission in the shape of GET /api/agent/preorders/submissions/:id.
 export const POST = agentWriteRoute<Ctx>(async (w, { params }) => {

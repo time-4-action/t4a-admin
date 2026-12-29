@@ -56,6 +56,7 @@ const DATES_FROM_UPDATED = new Set(["mkSyncedAt", "lastSeenInMk"]);
 
 // Read as false when missing, but stored as missing: showing or hiding the orders of a whole
 // campaign takes the preorders where this is false or true, never one without the field.
+// Its first edit in the app stores the false. A null counts as missing.
 const STAYS_UNSET = ["resultPublishedToCustomer"];
 
 export type CollectionResult = {
@@ -122,6 +123,7 @@ async function copyCollection(mongo: Db, tx: postgres.TransactionSql, collection
     ids.push(id);
     const { values, problems } = toValues(table.fields, doc);
     const unset = STAYS_UNSET.filter((k) => k in table.fields && doc[k] == null);
+    for (const k of unset) values[k] = false;
     for (const p of problems) r.notes.set(p, [...(r.notes.get(p) ?? []), id]);
     batch.push({ id, values, unset });
     if (batch.length === BATCH) await writeBatch(tx, table, batch.splice(0), r);

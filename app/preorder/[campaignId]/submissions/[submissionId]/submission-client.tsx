@@ -222,7 +222,11 @@ export default function SubmissionClient({
         body: JSON.stringify(body),
       });
       const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j?.message ?? j?.error ?? "Unlock failed");
+      if (!r.ok) {
+        // The refusal can come with an order that was found in Metakocka and linked.
+        await load().then(setData).catch(() => undefined);
+        throw new Error(j?.message ?? j?.error ?? "Unlock failed");
+      }
       setUnlockDialog(false);
       setData(await load());
     });

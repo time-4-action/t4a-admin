@@ -243,7 +243,7 @@ describe("admin submissions", () => {
 });
 
 describe("showing or hiding the orders of a whole campaign", () => {
-  it("takes the preorders in the other state, no drafts and none from before the field", async () => {
+  it("takes the preorders in the other state, no drafts, and one from before the field only once it was edited", async () => {
     const id = await open();
     const sub = (partnerMkId: string, status: string, resultPublishedToCustomer: boolean) =>
       seedSubmission({ campaignId: id, partnerMkId, partnerName: partnerMkId, status, resultPublishedToCustomer } as never);
@@ -255,6 +255,8 @@ describe("showing or hiding the orders of a whole campaign", () => {
     const run = async (published: boolean) => (await json(await publishAll.POST(post({ published }), ctx(id)))).body;
     expect(await run(true)).toMatchObject({ total: 1, skipped: [{ partnerName: "hidden" }] });
     expect(await run(false)).toMatchObject({ total: 1, skipped: [{ partnerName: "shown" }] });
+    expect((await adminSub.PATCH(post({ dismissUnlockRequest: true }), ctx(old))).status).toBe(200);
+    expect(await run(true)).toMatchObject({ total: 2 });
   });
 });
 

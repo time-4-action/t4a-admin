@@ -7,7 +7,8 @@ import "server-only";
 //   registerSalesOrder   submit / retry → exactly one MK sales order per submission
 //   readSubmissionOrder  the live MK order compared to the request (allocation)
 //   publishResult        make that order visible to the customer (or hide it again)
-//   detachSalesOrder     unlink a superseded order before an admin unlock
+//   detachSalesOrder     admin unlock: unlink the superseded order
+//   unlockUnregistered   admin unlock of a preorder whose registration did not succeed
 //
 // Idempotency rests on THREE things: the submission's atomic state transitions (only
 // one caller ever holds `mkOrder.state = pending` for a given attempt window), a
@@ -106,7 +107,8 @@ function isLegacyDoc(doc: Pick<IPreorderSubmission, "mkOrder" | "mkSalesOrder">)
 
 // Try to take the registration lock: allowed from `failed`, or from a `pending` that
 // is older than the stale window (an abandoned attempt). Returns the fresh doc when
-// acquired, null when someone else holds it.
+// acquired, null when someone else holds it. (A preorder can be confirmed by hand while
+// its registration failed; unlocking that one takes the lock too.)
 async function acquireLock(id: string, now: Date): Promise<IPreorderSubmission | null> {
   const sql = getSql();
   const [taken] = await sql`
@@ -114,7 +116,7 @@ async function acquireLock(id: string, now: Date): Promise<IPreorderSubmission |
     SET mk_order = mk_order || ${jsonParam(sql, { state: "pending", lockedAt: now, lastAttemptAt: now })}
                  || jsonb_build_object('attempts', coalesce((mk_order->>'attempts')::int, 0) + 1),
         updated_at = ${new Date()}
-    WHERE id = ${id} AND status = 'submitted'
+    WHERE id = ${id} AND status <> 'draft'
       AND (mk_order->>'state' = 'failed'
         OR (mk_order->>'state' = 'pending' AND (mk_order->>'lockedAt')::timestamptz < ${new Date(now.getTime() - REGISTRATION_STALE_MS)}))
     RETURNING *`;
@@ -401,15 +403,52 @@ export async function publishResult(
   return { ok: true };
 }
 
-// ── detaching (admin unlock) ──────────────────────────────────────────────────
+// ── admin unlock ──────────────────────────────────────────────────────────────
 
+const STILL_REGISTERING = "The Metakocka order is still being registered — try again in a moment.";
+
+export type UnlockUnregisteredResult = { ok: true } | { ok: false; status: number; error: "registering" | "order-attached" | "lookup-failed"; message: string; countCode?: string };
+
+// Unlock a preorder whose registration `failed`, or was abandoned while `pending`.
+// Metakocka can have its order all the same (only the answer was lost), and the customer's
+// next submit would then create a second one. So the order is looked up first, as a retry
+// does, and with the lock a retry takes: found, it is linked and the preorder stays locked,
+// for the admin to unlock it knowing about the order. No answer: refused.
+export async function unlockUnregistered(doc: IPreorderSubmission, actor: SubmitActor, opts: { port?: MkOrderPort } = {}): Promise<UnlockUnregisteredResult> {
+  const now = new Date();
+  const locked = await acquireLock(doc._id, now);
+  if (!locked) return { ok: false, status: 409, error: "registering", message: STILL_REGISTERING };
+
+  const key = buyerOrderKey(String(locked._id), locked.submitRevision || 1);
+  const found = await (opts.port ?? realMkPort).getByBuyerOrder(key);
+  if (found.status === "error") {
+    await markFailed(doc._id, `lookup inconclusive: ${found.error}`, key);
+    return { ok: false, status: 502, error: "lookup-failed", message: "Metakocka did not answer, so it is not certain that it has no order for this preorder. Try again when it is reachable." };
+  }
+  if (found.status === "ok") {
+    const { mkId, countCode, sumAll } = found.order;
+    await markCreated(doc._id, { mkId, countCode, totalPrice: sumAll ?? null }, actor, key);
+    return { ok: false, status: 409, error: "order-attached", countCode, message: `Metakocka already has the order ${countCode} for this preorder. It is linked now. Unlock again to detach it.` };
+  }
+  const sql = getSql();
+  const [unlocked] = await sql`
+    UPDATE preorder_submissions
+    SET status = 'draft', mk_order = NULL, unlock_request_note = NULL, unlock_requested_at = NULL,
+        result_published_to_customer = false, published_hash = NULL, updated_at = ${new Date()}
+    WHERE id = ${doc._id} AND mk_order->>'lockedAt' = ${now.toISOString()}
+    RETURNING id`;
+  return unlocked ? { ok: true } : { ok: false, status: 409, error: "registering", message: STILL_REGISTERING };
+}
+
+// Move the linked order to the preorder's history and unlock it, in one step: in between,
+// a retry would register it again.
 export async function detachSalesOrder(
   doc: IPreorderSubmission,
   opts: { deleteInMk: boolean; actor: SubmitActor; reason?: string | null; port?: MkOrderPort },
 ): Promise<{ ok: true; deletedInMk: boolean } | { ok: false; status: number; error: string }> {
   if (doc.mkOrder?.state === "pending") {
     const stale = doc.mkOrder.lockedAt && Date.now() - new Date(doc.mkOrder.lockedAt).getTime() > REGISTRATION_STALE_MS;
-    if (!stale) return { ok: false, status: 409, error: "The Metakocka order is still being registered — try again in a moment." };
+    if (!stale) return { ok: false, status: 409, error: STILL_REGISTERING };
   }
   const ref = doc.mkSalesOrder?.mkId ? doc.mkSalesOrder : null;
   let deletedInMk = false;
@@ -436,7 +475,7 @@ export async function detachSalesOrder(
   await sql`
     UPDATE preorder_submissions
     SET mk_sales_order_history = mk_sales_order_history || ${jsonParam(sql, history)},
-        mk_sales_order = NULL, mk_order = NULL, result_published_to_customer = false, published_hash = NULL, updated_at = ${new Date()}
+        status = 'draft', mk_sales_order = NULL, mk_order = NULL, result_published_to_customer = false, published_hash = NULL, updated_at = ${new Date()}
     WHERE id = ${doc._id}`;
   return { ok: true, deletedInMk };
 }

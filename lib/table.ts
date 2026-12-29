@@ -77,7 +77,8 @@ export function defineTable<T extends Doc>(name: string, fields: Fields, jsonCol
      * Edit a document that was read earlier. The row is locked and `doc` is refreshed
      * from it before `change` runs, so an edit is always made on the current state and
      * two edits of one document never lose each other. Only the columns that changed are
-     * written. `change` must be synchronous: the lock is held while it runs.
+     * written, and the default of a field that was never stored: from its first edit on, a
+     * document holds it. `change` must be synchronous: the lock is held while it runs.
      */
     async edit<R>(doc: T, change: (doc: T) => R): Promise<R> {
       return (await getSql().begin(async (tx) => {
@@ -87,10 +88,12 @@ export function defineTable<T extends Doc>(name: string, fields: Fields, jsonCol
         const before = Object.fromEntries(names.map((k) => [k, JSON.stringify((doc as Row)[k])]));
         const result = change(doc);
         const after = cast(doc as Row);
-        const changed = Object.fromEntries(names.filter((k) => JSON.stringify(after[k]) !== before[k]).map((k) => [k, after[k] ?? null]));
+        const edited = names.filter((k) => JSON.stringify(after[k]) !== before[k]);
+        const defaults = names.filter((k) => row[k] == null && after[k] != null);
+        const changed = Object.fromEntries([...edited, ...defaults].map((k) => [k, after[k] ?? null]));
         if (Object.keys(changed).length) {
           cast(changed, true);
-          const updatedAt = new Date();
+          const updatedAt = edited.length ? new Date() : doc.updatedAt!;
           await tx`UPDATE ${tx(name)} SET ${tx({ ...columns(tx, changed), updatedAt })} WHERE id = ${doc._id}`;
           replace(doc, { _id: doc._id, ...after, createdAt: doc.createdAt, updatedAt } as unknown as T);
         }
