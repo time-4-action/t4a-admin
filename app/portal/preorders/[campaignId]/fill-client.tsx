@@ -69,6 +69,7 @@ import {
   type PricingContext,
   type PortalPreorderRef,
 } from "@/types/preorder";
+import { forgetUnsaved, keepUnsaved, newFormKey, readUnsaved } from "./unsaved";
 
 type Mode = FillMode;
 
@@ -91,8 +92,9 @@ type LoadData = {
   frozen: PreorderCampaign | null;
   allocation?: AllocationResult;
   orderMkId?: string | null;
-  partner?: { name: string };
+  partner?: { mkId: string; name: string };
   preorders?: PortalPreorderRef[];
+  ofForm?: boolean; // the preorder this very form wrote (asked for with its key)
 };
 
 // The fill page URL of one of the customer's preorders in this campaign.
@@ -128,6 +130,11 @@ export default function FillClient({
   // URL is pointed at it so a reload stays on the same preorder.
   const [subId, setSubId] = useState(initialSubmission);
   const subIdRef = useRef(initialSubmission);
+  // This form's key goes with every write: sent again, it is the same preorder.
+  const formKeyRef = useRef("");
+  // A submit was sent and no answer came. Until that is settled nothing can be changed:
+  // what is sent again must be what the first one sent.
+  const [unconfirmed, setUnconfirmed] = useState(false);
   const [preorders, setPreorders] = useState<PortalPreorderRef[]>([]);
   const [campaign, setCampaign] = useState<PortalCampaign | null>(null);
   const [frozen, setFrozen] = useState<PreorderCampaign | null>(null);
@@ -171,7 +178,11 @@ export default function FillClient({
     const qs = new URLSearchParams();
     if (account) qs.set("account", account);
     if (subIdRef.current) qs.set("submission", subIdRef.current);
-    else if (startNew) qs.set("new", "1");
+    else {
+      if (startNew) qs.set("new", "1");
+      formKeyRef.current ||= readUnsaved(campaignId, account, "")?.formKey ?? newFormKey();
+      qs.set("form", formKeyRef.current);
+    }
     const q = qs.toString();
     const r = await fetch(`/api/portal/preorder/campaigns/${campaignId}${q ? `?${q}` : ""}`, { cache: "no-store" });
     const data = await r.json();
@@ -201,13 +212,28 @@ export default function FillClient({
         if (!mounted.current) return;
         applyLoad(data);
         setActiveTabId((data.frozen ?? data.campaign).tabs[0]?.id ?? null);
+        // Entries of this tab that the server had not confirmed when the page was left.
+        const id = data.submission.id;
+        const byId = id ? readUnsaved(campaignId, account, id) : null;
+        const left = byId ?? (!id || data.ofForm ? readUnsaved(campaignId, account, "") : null);
+        formKeyRef.current = left?.formKey || formKeyRef.current || newFormKey();
+        if (!left || left.partnerMkId !== data.partner?.mkId) return;
+        if (data.submission.status !== "draft" || data.campaign.status !== "open") {
+          if (left.submitting && data.submission.status !== "draft") setFlash("Your preorder was submitted.");
+          forgetUnsaved(campaignId, account, id);
+          return;
+        }
+        setQuantities(left.quantities);
+        setTerms(left.terms);
+        if (left.submitting) setUnconfirmed(true);
+        else setAutoState("pending");
       })
       .catch((e) => setError(e instanceof Error ? e.message : "error"))
       .finally(() => setLoading(false));
     return () => {
       mounted.current = false;
     };
-  }, [load, applyLoad]);
+  }, [load, applyLoad, campaignId, account]);
 
   // While the order is being registered with Metakocka, poll until it settles.
   const registering = submission?.registration.state === "pending";
@@ -234,9 +260,9 @@ export default function FillClient({
   // Locked = view only; an admin must unlock it (revert to draft) to allow edits.
   const locked = useMemo(() => {
     if (!campaign) return false;
-    if (campaign.status !== "open") return true;
+    if (campaign.status !== "open" || unconfirmed) return true;
     return status === "submitted" || status === "confirmed";
-  }, [campaign, status]);
+  }, [campaign, status, unconfirmed]);
 
   // The sheet to render: the frozen snapshot once submitted (what was agreed), else
   // the live effective campaign.
@@ -297,21 +323,39 @@ export default function FillClient({
     [sheet, activeTabId],
   );
 
+  const partnerMkId = submission?.partnerMkId ?? "";
+  const keep = useCallback(
+    (submitting: boolean) => keepUnsaved(campaignId, account, subIdRef.current, { formKey: formKeyRef.current, partnerMkId, quantities, terms, submitting }),
+    [campaignId, account, partnerMkId, quantities, terms],
+  );
+  const keepRef = useRef(keep);
+  useEffect(() => {
+    keepRef.current = keep;
+  }, [keep]);
+
   const save = useCallback(
     async (action: "save" | "submit") => {
       if (!campaign) return;
       setBusy(action);
       setError(null);
+      // Until an answer comes, a reload has to find out what became of the submit.
+      if (action === "submit") keep(true);
+      let answered = false;
       try {
         const r = await fetch(`/api/portal/preorder/submissions`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ campaignId, submissionId: subIdRef.current || undefined, account: account || undefined, quantities, terms, action }),
+          body: JSON.stringify({ campaignId, submissionId: subIdRef.current || undefined, formKey: formKeyRef.current, account: account || undefined, quantities, terms, action }),
         });
         const data = await r.json();
+        // A 5xx says nothing about whether it was done, and neither does "no account": that is
+        // also the answer while the customer cannot be looked up.
+        answered = r.status < 500 && data?.error !== "no-account";
         if (r.status === 409 && data?.error === "locked") throw new Error("This preorder is locked. Please contact us to make changes.");
         if (!r.ok) throw new Error(data?.message ?? data?.error ?? "Save failed");
         if (data.submission?.id) subIdRef.current = data.submission.id;
+        forgetUnsaved(campaignId, account, subIdRef.current);
+        setUnconfirmed(false);
         const dropped: string[] = data.dropped ?? [];
         if (action === "submit") {
           // Reload everything: the frozen sheet and registration state come from the server.
@@ -333,17 +377,39 @@ export default function FillClient({
         } else {
           setSubmission(data.submission);
           setStatus(data.submission.status);
+          setSavedAt(new Date());
+          setAutoState("saved");
           setFlash(dropped.length ? `Draft saved · ${dropped.length} item${dropped.length === 1 ? "" : "s"} kept aside (no longer offered to you)` : "Draft saved");
         }
         setTimeout(() => setFlash(null), 4500);
       } catch (e) {
+        if (action === "submit") {
+          setUnconfirmed(!answered);
+          if (!answered) return;
+          keep(false);
+        }
         setError(e instanceof Error ? e.message : "Save failed");
       } finally {
         setBusy(null);
       }
     },
-    [campaign, campaignId, account, quantities, terms, load, applyLoad],
+    [campaign, campaignId, account, quantities, terms, load, applyLoad, keep],
   );
+
+  // After a submit without an answer: it may have arrived, so look first, then send the
+  // same again. The server recognises the form and never submits it twice.
+  const settleSubmit = useCallback(async () => {
+    setBusy("submit");
+    const fresh = await load().catch(() => null);
+    const ours = fresh && (fresh.ofForm || subIdRef.current);
+    if (!ours || fresh.submission.status === "draft") return save("submit");
+    forgetUnsaved(campaignId, account, fresh.submission.id);
+    applyLoad(fresh);
+    setUnconfirmed(false);
+    setBusy(null);
+    setFlash("Your preorder was submitted.");
+    setTimeout(() => setFlash(null), 4500);
+  }, [load, applyLoad, save, campaignId, account]);
 
   // Autosave the draft: every change after the first load is saved 1.2 s after the
   // customer stops typing (never while another save / submit is in flight, never once
@@ -356,6 +422,7 @@ export default function FillClient({
     if (!loadedRef.current) return;
     if (locked) return;
     dirtyRef.current = true;
+    keep(false);
     setAutoState("pending");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [quantities, terms]);
@@ -372,7 +439,7 @@ export default function FillClient({
         const r = await fetch(`/api/portal/preorder/submissions`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ campaignId, submissionId: subIdRef.current || undefined, account: account || undefined, quantities, terms, action: "save" }),
+          body: JSON.stringify({ campaignId, submissionId: subIdRef.current || undefined, formKey: formKeyRef.current, account: account || undefined, quantities, terms, action: "save" }),
         });
         const data = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(data?.message ?? data?.error ?? "Autosave failed");
@@ -383,6 +450,10 @@ export default function FillClient({
         }
         setSavedAt(new Date());
         setAutoState(dirtyRef.current ? "pending" : "saved");
+        // A submit that started meanwhile keeps its own note.
+        if (readUnsaved(campaignId, account, "")?.submitting || readUnsaved(campaignId, account, subIdRef.current)?.submitting) return;
+        forgetUnsaved(campaignId, account, subIdRef.current);
+        if (dirtyRef.current) keepRef.current(false);
       } catch {
         setAutoState("error");
       }
@@ -390,6 +461,18 @@ export default function FillClient({
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoState, quantities, terms, locked, busy, campaignId, account]);
+
+  // Closing the tab would lose entries that could not be saved.
+  const reloadingRef = useRef(false); // a reload in this tab keeps them
+  const atRisk = unconfirmed || (autoState === "error" && !locked);
+  useEffect(() => {
+    if (!atRisk) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      if (!reloadingRef.current) e.preventDefault();
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [atRisk]);
 
   const retryRegistration = useCallback(async () => {
     if (!submission?.id) return;
@@ -744,7 +827,7 @@ export default function FillClient({
                   <CheckCircle2 className="w-3 h-3" /> Submitted{submission?.submittedAt ? ` ${fmtDate(submission.submittedAt)}` : ""}
                 </span>
               )}
-              {locked && (
+              {locked && !unconfirmed && (
                 <span className="inline-flex items-center gap-1 text-muted-foreground font-medium">
                   <Lock className="w-3 h-3" /> Locked
                 </span>
@@ -938,7 +1021,22 @@ export default function FillClient({
                 Minimum order value: <span className="font-medium text-foreground">{fmtMoney(campaign.effective.minOrderAmount, currency)}</span>
               </p>
             )}
-            {locked ? (
+            {unconfirmed ? (
+              <div className="p-3 space-y-2" role="alert">
+                <p className="text-[13px] font-medium text-amber-900 dark:text-amber-200 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" /> We don&rsquo;t know yet whether your preorder arrived
+                </p>
+                <p className="text-[12px] text-muted-foreground">
+                  The connection was lost while you were submitting. Everything you entered is kept here. Try again: your preorder will not be submitted twice.
+                </p>
+                <Button className="w-full" onClick={settleSubmit} disabled={busy !== null}>
+                  {busy === "submit" ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />} Try again
+                </Button>
+                <p className="text-[11px] text-muted-foreground text-center">
+                  Still not working? <button type="button" className="underline" onClick={() => { reloadingRef.current = true; window.location.reload(); }}>Reload the page</button>
+                </p>
+              </div>
+            ) : locked ? (
               <div className="p-3 space-y-2">
                 <div className="text-[12px] text-muted-foreground flex items-start gap-2">
                   <Lock className="w-3.5 h-3.5 mt-0.5 shrink-0" />

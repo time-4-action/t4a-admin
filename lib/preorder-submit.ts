@@ -12,6 +12,11 @@ import "server-only";
 // next number after the partner's last. Without that flag a partner whose preorder is
 // submitted gets 409 `locked`, exactly as before.
 //
+// A submit whose answer got lost is sent again by the customer. Every fill form therefore
+// has a key (`formKey`), stored with each write: the same form means the same preorder, and
+// a submit that has already happened is answered as what it is, never done twice. Without
+// it, a campaign that allows several would get a second preorder and a second order.
+//
 // Race safety without optimistic concurrency: every write is ONE atomic statement that
 // only touches a row whose status is `draft`. A new preorder is an upsert into the
 // unique (campaign_id, partner_mk_id, seq) slot: when another tab submitted that slot
@@ -53,6 +58,8 @@ export type SubmitInput = {
   // The preorder to write (one of this partner's in this campaign). Absent = the open
   // draft, else a new preorder.
   submissionId?: string | null;
+  // Made by the browser, one per fill form (see the header comment).
+  formKey?: string | null;
   // Tests inject a fake Metakocka port.
   port?: MkOrderPort;
   now?: Date;
@@ -96,6 +103,14 @@ async function writeDraft(slot: Slot, set: Partial<IPreorderSubmission>, submitA
     }
     return doc;
   });
+}
+
+type Terms = Pick<PreorderTerms, "comment"> & { deliveryDate?: Date | null };
+
+function sameOrder(doc: IPreorderSubmission, quantities: Record<string, number>, terms: Terms): boolean {
+  const key = (q: [string, number][], t: Terms | null | undefined) =>
+    JSON.stringify([q.sort(([a], [b]) => (a < b ? -1 : 1)), t?.comment || "", t?.deliveryDate?.getTime() ?? 0]);
+  return key(doc.lines.map((l) => [l.rowId, l.qty]), doc.terms) === key(Object.entries(quantities), terms);
 }
 
 export async function saveOrSubmitPreorder(input: SubmitInput): Promise<SubmitResult> {
@@ -191,16 +206,24 @@ export async function saveOrSubmitPreorder(input: SubmitInput): Promise<SubmitRe
     message: "This preorder has already been submitted and is locked.",
     doc,
   });
+  const formKey = input.formKey ?? null;
+  const ofThisForm = (all: IPreorderSubmission[]) => (formKey ? all.find((s) => s.formKey === formKey) : undefined);
+  // The preorder is not a draft. Submitted by this form with the same content: that is what
+  // the customer is asking for, only the answer had not arrived.
+  const notADraft = (doc: IPreorderSubmission | null): SubmitResult =>
+    submit && doc && doc.status !== "draft" && doc === ofThisForm([doc]) && sameOrder(doc, cleanQty, termsDoc)
+      ? { ok: true, doc, dropped, register: null }
+      : lockedResult(doc);
   let existing: IPreorderSubmission | null;
   if (input.submissionId) {
     existing = subs.find((s) => s._id === input.submissionId) ?? null;
     if (!existing) return { ok: false, status: 404, error: "invalid", message: "Preorder not found." };
   } else {
-    existing = subs.find((s) => s.status === "draft") ?? null;
+    existing = ofThisForm(subs) ?? subs.find((s) => s.status === "draft") ?? null;
   }
   let slot: Slot;
   if (existing) {
-    if (existing.status !== "draft") return lockedResult(existing);
+    if (existing.status !== "draft") return notADraft(existing);
     slot = { id: existing._id };
   } else if (subs.length === 0) {
     slot = { campaignId, partnerMkId: partner.mkId, seq: 1 };
@@ -235,7 +258,7 @@ export async function saveOrSubmitPreorder(input: SubmitInput): Promise<SubmitRe
   const identity = { partnerName: partner.name, partnerEmail: partner.email ?? undefined };
 
   // 2. One atomic write per action.
-  let set: Partial<IPreorderSubmission> = { lines, totals, terms: termsDoc, ...identity };
+  let set: Partial<IPreorderSubmission> = { lines, totals, terms: termsDoc, formKey, ...identity };
   if (submit) {
     const snapshot = buildCommercialSnapshot(effective, cleanQty, now, vat);
     set = {
@@ -255,7 +278,11 @@ export async function saveOrSubmitPreorder(input: SubmitInput): Promise<SubmitRe
   }
   let doc: IPreorderSubmission | null;
   try {
-    doc = await writeDraft(slot, set, submit ? now : null);
+    doc = await writeDraft(slot, set, submit ? now : null).catch((err) => {
+      // The same form wrote another row at this moment.
+      if ((err as { constraint_name?: string }).constraint_name === "preorder_submissions_form_key_idx") return null;
+      throw err;
+    });
   } catch (err) {
     if (!connectionLost(err)) throw err;
     console.error("[preorder] could not confirm a write:", errorText(err));
@@ -263,13 +290,13 @@ export async function saveOrSubmitPreorder(input: SubmitInput): Promise<SubmitRe
       ok: false,
       status: 503,
       error: "unconfirmed",
-      message: `We could not confirm that your preorder was ${submit ? "submitted" : "saved"}. Reload the page to see how it stands before you try again.`,
+      message: `We could not confirm that your preorder was ${submit ? "submitted" : "saved"}. Your entries are kept. Try again: it will not be ${submit ? "submitted" : "saved"} twice.`,
     };
   }
   // No draft there: it was submitted meanwhile.
   if (!doc) {
-    const taken = existing ? await findSubmission(existing._id) : (await partnerSubmissions(campaignId, partner.mkId)).find((s) => "seq" in slot && s.seq === slot.seq);
-    return lockedResult(taken ?? null);
+    const all = await partnerSubmissions(campaignId, partner.mkId);
+    return notADraft(ofThisForm(all) ?? all.find((s) => ("id" in slot ? s._id === slot.id : s.seq === slot.seq)) ?? null);
   }
   if (submit && !doc.firstSubmittedAt) doc.firstSubmittedAt = now;
 

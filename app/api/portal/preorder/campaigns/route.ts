@@ -70,7 +70,7 @@ export async function GET(req: NextRequest) {
           const myStage: SubmissionStage | null = s
             ? submissionStage({
                 status: s.status,
-                mkOrder: s.mkOrder?.state ? { state: s.mkOrder.state, buyerOrder: "", attempts: 0 } : null,
+                mkOrder: s.mkOrder?.state ? { state: s.mkOrder.state, buyerOrder: "", attempts: 0, lockedAt: s.mkOrder.lockedAt?.toISOString() ?? null } : null,
                 mkSalesOrder: s.mkSalesOrder?.mkId ? { mkId: s.mkSalesOrder.mkId, countCode: s.mkSalesOrder.countCode } : null,
                 resultPublishedToCustomer: s.resultPublishedToCustomer,
               })

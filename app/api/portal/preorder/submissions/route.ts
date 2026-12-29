@@ -3,7 +3,7 @@ import { resolvePortalAccount } from "@/lib/portal";
 import { findCampaign, toId, toPortalSubmissionView, partnerHasCampaignAccess } from "@/lib/preorder";
 import { saveOrSubmitPreorder } from "@/lib/preorder-submit";
 import { defaultTermsFromPartner } from "@/lib/preorder-terms";
-import type { PreorderTerms } from "@/types/preorder";
+import { isFormKey, type PreorderTerms } from "@/types/preorder";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -12,6 +12,7 @@ export const dynamic = "force-dynamic";
 // Body: { campaignId, submissionId?, quantities: {rowId: qty}, terms, action: "save" | "submit" }.
 // `submissionId` names which of the partner's preorders (absent = the open draft, else
 // a new one — see lib/preorder-submit.ts).
+// `formKey` names the open form: sent again after a lost answer, it is the same preorder.
 // The partner is resolved from the session; quantities are validated against the
 // partner's EFFECTIVE campaign; on submit the Metakocka sales order is registered
 // immediately (lib/preorder-submit.ts). The response never carries MK identifiers.
@@ -20,6 +21,7 @@ export async function POST(request: Request) {
     account?: string;
     campaignId?: string;
     submissionId?: string;
+    formKey?: string;
     quantities?: Record<string, number>;
     terms?: PreorderTerms;
     action?: "save" | "submit";
@@ -48,6 +50,7 @@ export async function POST(request: Request) {
   const result = await saveOrSubmitPreorder({
     campaignDoc,
     submissionId: toId(body.submissionId),
+    formKey: isFormKey(body.formKey) ? body.formKey : null,
     partner: { mkId: partner.mkId, name: partner.name, email: partner.emails?.[0], mk: partner },
     quantities: body.quantities ?? {},
     // Identity + addresses are Metakocka's, never the browser's: only the requested

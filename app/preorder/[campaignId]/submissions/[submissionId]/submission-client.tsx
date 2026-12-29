@@ -43,6 +43,7 @@ import {
 } from "@/app/preorder/preorder-shared";
 import { MkOrderStateBadge, SubmissionStageBadge, VisibilityBadge, MarketChip } from "@/app/preorder/preorder-badges";
 import {
+  isRegistrationStale,
   LINE_STATUS_LABELS,
   CUSTOMER_KIND_LABELS,
   CONFIG_SOURCE_LABELS,
@@ -127,7 +128,7 @@ export default function SubmissionClient({
   }, [load]);
 
   // Poll while a registration is in flight.
-  const registering = data?.submission.mkOrder?.state === "pending";
+  const registering = data?.submission.mkOrder?.state === "pending" && !isRegistrationStale(data.submission.mkOrder);
   useEffect(() => {
     if (!registering) return;
     const id = setInterval(() => {
@@ -537,16 +538,18 @@ export default function SubmissionClient({
               ) : submission.status !== "submitted" ? (
                 <p className="text-muted-foreground">The order is registered when the customer submits.</p>
               ) : null}
-              {submission.mkOrder?.state === "pending" && (
-                <p className="text-sky-700 dark:text-sky-300 inline-flex items-center gap-1.5"><Loader2 className="w-3.5 h-3.5 animate-spin" /> Registering… since {fmtDateTime(submission.mkOrder.lockedAt)}</p>
-              )}
+              {submission.mkOrder?.state === "pending" && (registering ? (
+                <p className="text-sky-700 dark:text-sky-300 inline-flex items-center gap-1.5"><Loader2 className="w-3.5 h-3.5 animate-spin" /> {submission.mkOrder.lastError ? "Waiting for Metakocka…" : "Registering…"} since {fmtDateTime(submission.mkOrder.lockedAt)}</p>
+              ) : (
+                <p className="text-amber-700 dark:text-amber-300">The registration got no answer. Registering again looks the order up first.</p>
+              ))}
               {submission.mkOrder?.state === "failed" && (
                 <div className="rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200/60 dark:border-rose-800/50 px-2.5 py-2 space-y-1">
                   <div className="font-medium text-rose-700 dark:text-rose-300">Registration failed ({submission.mkOrder.attempts} attempt{submission.mkOrder.attempts === 1 ? "" : "s"})</div>
                   <div className="text-[11px] text-rose-700/80 dark:text-rose-300/80 break-words">{submission.mkOrder.lastError}</div>
                 </div>
               )}
-              {submission.status === "submitted" && (mkState === "failed" || (mkState === "pending" && isStale(submission.mkOrder?.lockedAt))) && (
+              {submission.status === "submitted" && (mkState === "failed" || (mkState === "pending" && !registering)) && (
                 <Button size="sm" className="w-full" onClick={register} disabled={busy !== null}>
                   {busy === "register" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShoppingCart className="w-3.5 h-3.5" />} Register in Metakocka
                 </Button>
@@ -657,7 +660,7 @@ export default function SubmissionClient({
                   hint="Otherwise staff must cancel it there by hand."
                 />
               </>
-            ) : submission.mkOrder?.state === "pending" ? (
+            ) : registering ? (
               <p className="text-amber-600 dark:text-amber-400">A registration is in progress — unlocking is refused until it settles.</p>
             ) : null}
           </div>
@@ -699,11 +702,6 @@ export default function SubmissionClient({
       </Dialog>
     </div>
   );
-}
-
-function isStale(lockedAt?: string | null): boolean {
-  if (!lockedAt) return true;
-  return Date.now() - new Date(lockedAt).getTime() > 180_000;
 }
 
 // The "Current Metakocka order" panel: the live order joined with the request.
@@ -751,24 +749,28 @@ function MkOrderPanel({
       </section>
     );
   }
-  if (state === "pending") {
+  const waiting = state === "pending" && !isRegistrationStale(submission.mkOrder ?? {});
+  if (waiting) {
     return (
       <section className="rounded-2xl border border-border bg-surface overflow-hidden divide-y divide-border/60">
         {head}
         <div className="bg-sky-50/70 dark:bg-sky-950/30 px-4 py-3 text-[12px] text-sky-800 dark:text-sky-200 flex items-center gap-2">
-          <Loader2 className="w-4 h-4 animate-spin shrink-0" /> Registering the order in Metakocka…
+          <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+          {submission.mkOrder?.lastError
+            ? "Metakocka did not answer and may still be storing the order. After 3 minutes you can register again: the order is looked up first, so there will not be a second one."
+            : "Registering the order in Metakocka…"}
         </div>
       </section>
     );
   }
-  if (state === "failed" || !submission.mkSalesOrder) {
+  if (state === "failed" || state === "pending" || !submission.mkSalesOrder) {
     return (
       <section className="rounded-2xl border border-border bg-surface overflow-hidden divide-y divide-border/60">
         {head}
         <div className="bg-rose-50/70 dark:bg-rose-950/30 px-4 py-3 text-[12px] text-rose-800 dark:text-rose-200 flex items-start gap-3">
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
           <div className="min-w-0 flex-1">
-            <div className="font-medium">No Metakocka order yet{state === "failed" ? " — the registration failed" : ""}.</div>
+            <div className="font-medium">No Metakocka order yet{state === "failed" ? " — the registration failed" : state === "pending" ? " — the registration got no answer" : ""}.</div>
             {submission.mkOrder?.lastError && <div className="text-[11px] mt-0.5 break-words opacity-80">{submission.mkOrder.lastError}</div>}
           </div>
           <Button size="sm" onClick={onRegister} disabled={busy !== null} className="shrink-0">

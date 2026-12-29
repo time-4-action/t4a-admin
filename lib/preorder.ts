@@ -26,6 +26,7 @@ import { normalizeDiscountPct, normalizeVatRate, VAT_MODES, type VatConfig, type
 import type { MkPartner } from "@/types/documents";
 import {
   isLegacyMkOrder,
+  isRegistrationStale,
   isOrderCustomerVisible,
   submissionStage,
   MARKET_COLOR_KEYS,
@@ -513,7 +514,7 @@ export function toPortalSubmissionView(doc: IPreorderSubmission): PortalSubmissi
     if (mkOrder.state === "created") registration = { state: "done", canRetry: false };
     else if (mkOrder.state === "failed") registration = { state: "failed", canRetry: true };
     else {
-      const stale = mkOrder.lockedAt ? Date.now() - new Date(mkOrder.lockedAt).getTime() > REGISTRATION_STALE_MS : true;
+      const stale = isRegistrationStale(mkOrder);
       registration = { state: stale ? "failed" : "pending", canRetry: stale };
     }
   } else if (isLegacyMkOrder(full)) registration = { state: "done", canRetry: false };
@@ -525,10 +526,6 @@ export function toPortalSubmissionView(doc: IPreorderSubmission): PortalSubmissi
     published: isOrderCustomerVisible(full),
   };
 }
-
-// A pending registration older than this is considered abandoned (the MK put_document
-// budget is 60 s + two 20 s lookups + slack) and may be retried.
-export const REGISTRATION_STALE_MS = 180_000;
 
 export function toSubmissionSummary(doc: IPreorderSubmission, countryIso?: string | null): PreorderSubmissionSummary {
   const view = toSubmissionView(doc);
@@ -552,7 +549,7 @@ export function toSubmissionSummary(doc: IPreorderSubmission, countryIso?: strin
     allocatedQty: view.mkOrder?.lastSeen?.lineQty ?? null,
     countryIso: view.snapshot?.countryIso ?? countryIso ?? null,
     marketName: view.snapshot?.market?.name ?? null,
-    failedError: view.mkOrder?.state === "failed" ? view.mkOrder.lastError ?? null : null,
+    failedError: view.stage === "registration-failed" ? view.mkOrder?.lastError ?? null : null,
   };
 }
 

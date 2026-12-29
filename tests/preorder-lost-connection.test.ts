@@ -3,7 +3,8 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { closeSql, retryLost } from "@/lib/db";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
-import { REGISTRATION_STALE_MS, toPortalSubmissionView } from "@/lib/preorder";
+import { toPortalSubmissionView } from "@/lib/preorder";
+import { REGISTRATION_STALE_MS } from "@/types/preorder";
 import { registerSalesOrder } from "@/lib/preorder-mk";
 import { saveOrSubmitPreorder, type SubmitResult } from "@/lib/preorder-submit";
 import { campaigns, type IPreorderCampaign } from "@/models/preorder-campaign";

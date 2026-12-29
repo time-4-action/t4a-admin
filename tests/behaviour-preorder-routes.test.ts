@@ -15,7 +15,7 @@ vi.mock("@/lib/metakocka", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/metakocka")>()),
   resolvePartnerByEmail: async (email?: string) => Object.values(h.partners).find((p) => p.emails.includes(email ?? "")) ?? null,
   getPartnerById: async (id: string) => h.partners[id] ?? null,
-  createSalesOrder: async () => ({ ok: false, status: 503, error: "MK is down" }),
+  createSalesOrder: async () => ({ ok: false, status: 422, error: "MK refused it" }),
   getSalesOrderByBuyerOrder: async () => ({ status: "none" }),
   getSalesOrder: async () => ({ status: "error" }),
   deleteSalesOrder: async () => ({ ok: true }),
@@ -339,11 +339,11 @@ describe("portal", () => {
     expect(draft.body.dropped).toEqual(["s3"]);
     const sub = await send({ quantities: { s1: 2 }, action: "submit" });
     expect(sub.body.submission).toMatchObject({ id: draft.body.submission.id, status: "submitted", submitRevision: 1, registration: { state: "failed", canRetry: true }, published: false });
-    expect(JSON.stringify(sub.body)).not.toContain("MK is down");
+    expect(JSON.stringify(sub.body)).not.toContain("MK refused it");
     expect(await send({ quantities: { s1: 5 }, action: "save" })).toMatchObject({ status: 409, body: { error: "locked", submission: { id: draft.body.submission.id } } });
     const sid = draft.body.submission.id;
     expect((await json(await portalRegister.POST(at(), ctx(sid)))).body.submission.registration).toEqual({ state: "failed", canRetry: true });
-    expect((await json(await adminSub.GET(at(), ctx(sid)))).body.submission.mkOrder).toMatchObject({ state: "failed", attempts: 2, buyerOrder: `T4A${sid}.1`, lastError: "MK is down", lockedAt: null });
+    expect((await json(await adminSub.GET(at(), ctx(sid)))).body.submission.mkOrder).toMatchObject({ state: "failed", attempts: 2, buyerOrder: `T4A${sid}.1`, lastError: "MK refused it", lockedAt: null });
     const ask = await json(await unlock.POST(post({ campaignId: id, note: " typo " })));
     expect(ask.body.submission.unlockRequest).toEqual({ note: "typo", requestedAt: expect.stringMatching(/Z$/) });
     const view = (await json(await portalCampaign.GET(at(), ctx(id)))).body;

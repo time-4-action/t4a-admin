@@ -11,6 +11,7 @@ import "server-only";
 import { getSql } from "@/lib/db";
 import { findCampaign, findSubmission, grantAccess, hasSubmission, toCampaignView, toId } from "@/lib/preorder";
 import {
+  CHANGED_MEANWHILE,
   detachSalesOrder,
   publishResult,
   readSubmissionOrder,
@@ -22,7 +23,7 @@ import {
 import { repriceSubmission } from "@/lib/preorder-submit";
 import { getMkCustomer } from "@/lib/mk-customers";
 import { getPartnerById } from "@/lib/metakocka";
-import { computeConfirmedTotals, type AllocationResult, type CampaignStatus, type LineStatus, type SubmissionStatus } from "@/types/preorder";
+import { computeConfirmedTotals, isRegistrationStale, type AllocationResult, type CampaignStatus, type LineStatus, type SubmissionStatus } from "@/types/preorder";
 import type { IPreorderCampaign } from "@/models/preorder-campaign";
 import { submissions, type IPreorderSubmission } from "@/models/preorder-submission";
 
@@ -65,6 +66,7 @@ export async function patchSubmission(id: string, body: SubmissionPatch, actor: 
   if (!doc) return { ok: false, status: 404, body: { error: "not found" } };
 
   let status: SubmissionStatus | null = null;
+  let unlocked = false; // done already: the customer may have submitted again since
   if (body.status && SUB_STATUSES.includes(body.status)) {
     if (body.status === "draft" && doc.status !== "draft") {
       const hasOrder = !!doc.mkSalesOrder?.mkId;
@@ -82,18 +84,19 @@ export async function patchSubmission(id: string, body: SubmissionPatch, actor: 
           actor,
           reason: body.detachOrder?.reason ?? "unlocked for customer",
         });
-        if (!res.ok) return { ok: false, status: res.status, body: { error: "registering", message: res.error } };
+        if (!res.ok) return { ok: false, status: res.status, body: { error: res.error, message: res.message } };
       } else if (doc.mkOrder) {
         const res = await unlockUnregistered(doc, actor);
         if (!res.ok) return { ok: false, status: res.status, body: { error: res.error, message: res.message, countCode: res.countCode } };
       }
+      unlocked = hasOrder || !!doc.mkOrder;
       const reloaded = await findSubmission(id);
       if (!reloaded) return { ok: false, status: 404, body: { error: "not found" } };
       doc = reloaded;
     }
     // Only a real change is written: "draft" sent for a draft must not reopen a preorder
     // the customer submits at this moment.
-    if (body.status !== doc.status) status = body.status;
+    if (!unlocked && body.status !== doc.status) status = body.status;
   }
 
   const patchByRow = Array.isArray(body.lines) ? new Map(body.lines.map((l) => [l.rowId, l])) : null;
@@ -102,7 +105,9 @@ export async function patchSubmission(id: string, body: SubmissionPatch, actor: 
 
   // On the current record under its row lock: the customer, the Metakocka registration
   // and another admin may all be writing to it.
-  await submissions.edit(doc, (d) => {
+  const done = await submissions.edit(doc, (d) => {
+    // Registered since it was read (only a preorder without any order gets here).
+    if (status === "draft" && (d.mkOrder || d.mkSalesOrder)) return false;
     if (status) d.status = status;
 
     // Unlocking (→ draft) fulfils the customer's request; dismissing clears it too.
@@ -111,7 +116,7 @@ export async function patchSubmission(id: string, body: SubmissionPatch, actor: 
       d.unlockRequestedAt = null;
     }
 
-    if (!patchByRow) return;
+    if (!patchByRow) return true;
     for (const line of d.lines) {
       const p = patchByRow.get(line.rowId);
       if (!p) continue;
@@ -134,7 +139,9 @@ export async function patchSubmission(id: string, body: SubmissionPatch, actor: 
       }
       d.confirmedTotals = computeConfirmedTotals(toCampaignView(campaignDoc), quantities, confirmed);
     }
+    return true;
   });
+  if (!done) return { ok: false, status: 409, body: { error: "changed", message: CHANGED_MEANWHILE } };
   return { ok: true, doc };
 }
 
@@ -160,6 +167,10 @@ export async function registerSubmissionOrder(id: string, opts: { reprice?: bool
   }
   if (doc.mkSalesOrder?.mkId && (!doc.mkOrder || doc.mkOrder.state === "created")) {
     return { kind: "refused", status: 409, error: "A sales order already exists for this submission.", doc };
+  }
+  // Metakocka may be storing the order with the prices as they are.
+  if (doc.mkOrder?.state === "pending" && !isRegistrationStale(doc.mkOrder)) {
+    return { kind: "ran", status: 409, doc, result: { state: "pending", error: "registration already in progress" }, allocation: null };
   }
   if (opts.reprice || !doc.snapshot?.pricing) {
     const rp = await repriceSubmission(doc);

@@ -156,6 +156,8 @@ export interface IPreorderSubmission {
   seq: number;
   submitSource?: "customer" | "admin" | null;
   submittedBy?: string | null;
+  // The fill form that last wrote it, so a repeated submit is recognised.
+  formKey?: string | null;
   // Customer-initiated request to unlock a submitted preorder for further edits.
   unlockRequestNote?: string | null;
   unlockRequestedAt?: Date | null;
@@ -317,6 +319,7 @@ export const submissions = defineTable<IPreorderSubmission>(
     seq: number({ default: 1 }),
     submitSource: text(orNull),
     submittedBy: text(orNull),
+    formKey: text(orNull),
     unlockRequestNote: text(orNull),
     unlockRequestedAt: date(orNull),
     mkSalesOrder: salesOrderRef,
