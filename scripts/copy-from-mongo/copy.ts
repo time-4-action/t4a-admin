@@ -5,8 +5,10 @@
 //
 //   • Everything happens in ONE Postgres transaction. A dry run does all of it, checks
 //     included, and rolls back. A real run commits only when every document arrived.
-//   • Running it again is safe: rows are matched by id, and a row the app has changed
-//     since (a later updated_at) is kept.
+//   • Every run makes Postgres equal to MongoDB: it empties the tables and fills them
+//     again. So copy once while the old app runs, and again after stopping it.
+//   • It refuses when that would undo work: once the app has started on this database, or
+//     when there are rows it did not copy. `overwrite` runs it all the same.
 //   • Records are read the way the app read them: old documents get the defaults of
 //     fields added later (a preorder without `seq` is preorder 1). What that changes or
 //     leaves out is listed by field, with the ids of the documents.
@@ -61,34 +63,35 @@ export type CollectionResult = {
   table: string;
   documents: number; // in Mongo
   rows: number; // of those, now in Postgres
-  written: number;
-  keptNewer: number; // the app changed the row after the document: not overwritten
   rejected: { id: string; reason: string }[]; // could not be stored
   different: string[]; // read back differently than sent
-  extra: string[]; // in Postgres, not in Mongo
   notes: Map<string, string[]>; // "field: problem" → document ids
 };
 export type CopyResult = { ok: boolean; collections: CollectionResult[]; otherCollections: { name: string; documents: number; chat: boolean }[] };
 
 class Rollback extends Error {}
 
-export async function copyFromMongo(mongo: Db, sql: postgres.Sql, o: { dryRun: boolean }): Promise<CopyResult> {
+export async function copyFromMongo(mongo: Db, sql: postgres.Sql, o: { dryRun: boolean; overwrite?: boolean }): Promise<CopyResult> {
   let result: CopyResult | null = null;
   try {
     await sql.begin(async (tx) => {
       await applyMigrations(tx);
+      const reason = o.overwrite ? null : await inUse(tx);
+      if (reason) throw new Error(`${reason}. Copying would undo what was done there; see --overwrite`);
       const collections: CollectionResult[] = [];
       for (const [collection, table] of COLLECTIONS) collections.push(await copyCollection(mongo, tx, collection, table));
       const known = new Set(COLLECTIONS.map(([c]) => c));
       const others = (await mongo.listCollections({}, { nameOnly: true }).toArray()).map((c) => c.name).filter((n) => !known.has(n) && !n.startsWith("system."));
       result = {
-        ok: collections.every((c) => c.rows === c.documents && !c.rejected.length && !c.different.length && !c.extra.length),
+        ok: collections.every((c) => c.rows === c.documents && !c.rejected.length && !c.different.length),
         collections,
         otherCollections: await Promise.all(
           others.sort().map(async (name) => ({ name, documents: await mongo.collection(name).countDocuments(), chat: CHAT_COLLECTIONS.includes(name) })),
         ),
       };
       if (o.dryRun || !result.ok) throw new Rollback();
+      await tx`DELETE FROM data_move`;
+      await tx`INSERT INTO data_move (event, at) VALUES ('copied', now())`;
     });
   } catch (err) {
     if (!(err instanceof Rollback)) throw err;
@@ -96,11 +99,22 @@ export async function copyFromMongo(mongo: Db, sql: postgres.Sql, o: { dryRun: b
   return result!;
 }
 
+async function inUse(tx: postgres.TransactionSql): Promise<string | null> {
+  const events = (await tx<{ event: string }[]>`SELECT event FROM data_move`).map((x) => x.event);
+  if (events.includes("in_use")) return "The app has already started on this database";
+  if (events.includes("copied")) return null;
+  for (const [, table] of COLLECTIONS) {
+    if ((await tx`SELECT 1 FROM ${tx(table.name)} LIMIT 1`).length) return `${table.name} has rows this script did not copy`;
+  }
+  return null;
+}
+
 async function copyCollection(mongo: Db, tx: postgres.TransactionSql, collection: string, table: AnyTable): Promise<CollectionResult> {
   const r: CollectionResult = {
-    collection, table: table.name, documents: 0, rows: 0, written: 0, keptNewer: 0, rejected: [], different: [], extra: [], notes: new Map(),
+    collection, table: table.name, documents: 0, rows: 0, rejected: [], different: [], notes: new Map(),
   };
   const ids: string[] = [];
+  await tx`DELETE FROM ${tx(table.name)}`;
   const batch: Item[] = [];
   for await (const doc of mongo.collection(collection).find({}).sort({ _id: 1 })) {
     r.documents++;
@@ -117,7 +131,6 @@ async function copyCollection(mongo: Db, tx: postgres.TransactionSql, collection
   r.documents = await mongo.collection(collection).countDocuments();
   const [{ n }] = await tx<{ n: number }[]>`SELECT count(*)::int AS n FROM ${tx(table.name)} WHERE id = ANY(${ids})`;
   r.rows = n;
-  r.extra = (await tx<{ id: string }[]>`SELECT id FROM ${tx(table.name)} WHERE NOT (id = ANY(${ids})) ORDER BY id`).map((x) => x.id);
   return r;
 }
 
@@ -132,15 +145,12 @@ async function writeBatch(tx: postgres.TransactionSql, table: AnyTable, batch: I
   while (items.length) {
     let current: Item | null = null;
     try {
-      const outcomes = await tx.savepoint(async (sp) => {
-        const done: Awaited<ReturnType<typeof write>>[] = [];
-        for (current of items) done.push(await write(sp, table, current));
-        return done;
+      const different = await tx.savepoint(async (sp) => {
+        const ids: string[] = [];
+        for (current of items) if (!(await write(sp, table, current))) ids.push(current.id);
+        return ids;
       });
-      outcomes.forEach((outcome, i) => {
-        r[outcome === "kept" ? "keptNewer" : "written"]++;
-        if (outcome === "different") r.different.push(items[i].id);
-      });
+      r.different.push(...different);
       return;
     } catch (err) {
       const failed = current as Item | null;
@@ -151,20 +161,15 @@ async function writeBatch(tx: postgres.TransactionSql, table: AnyTable, batch: I
   }
 }
 
-async function write(tx: postgres.TransactionSql, table: AnyTable, { id, values, unset }: Item): Promise<"written" | "different" | "kept"> {
-  // Every column, so that running it again also clears a value that is gone.
+/** False when the row reads back differently than it was sent. */
+async function write(tx: postgres.TransactionSql, table: AnyTable, { id, values, unset }: Item): Promise<boolean> {
   const all = Object.fromEntries([...Object.keys(table.fields), "createdAt", "updatedAt"].map((k) => [k, unset.includes(k) ? null : (values[k] ?? null)]));
-  const columns = { ...table.columns(tx, all) } as never;
-  const [row] = await tx`
-    INSERT INTO ${tx(table.name)} ${tx({ id, ...(columns as object) } as never)}
-    ON CONFLICT (id) DO UPDATE SET ${tx(columns)} WHERE ${tx(table.name)}.updated_at <= excluded.updated_at
-    RETURNING *`;
-  if (!row) return "kept";
+  const [row] = await tx`INSERT INTO ${tx(table.name)} ${tx({ id, ...table.columns(tx, all) } as never)} RETURNING *`;
   const { _id, ...stored } = table.fromRow(row) as { _id: string };
   void _id;
   // Key order does not matter, and a null in a column of its own is read as an absent field.
   const plain = (v: object) => Object.fromEntries(Object.entries(JSON.parse(JSON.stringify(v))).filter(([, x]) => x !== null));
-  return isDeepStrictEqual(plain(stored), plain(values)) ? "written" : "different";
+  return isDeepStrictEqual(plain(stored), plain(values));
 }
 
 /** A document as the app reads it, and what was odd about it. */
@@ -216,10 +221,8 @@ export function report(r: CopyResult, o: { dryRun: boolean }): string {
   out.push(`${"collection".padEnd(22)}${"table".padEnd(26)}${"mongo".padStart(7)}${"postgres".padStart(10)}`);
   for (const c of r.collections) {
     out.push(`${c.collection.padEnd(22)}${c.table.padEnd(26)}${String(c.documents).padStart(7)}${String(c.rows).padStart(10)}${c.rows === c.documents ? "" : "   MISMATCH"}`);
-    if (c.keptNewer) out.push(`    ${c.keptNewer} kept: changed in Postgres after the copy`);
     for (const x of c.rejected) out.push(`    NOT STORED ${x.id}: ${x.reason}`);
     if (c.different.length) out.push(`    READS BACK DIFFERENTLY: ${some(c.different)}`);
-    if (c.extra.length) out.push(`    ONLY IN POSTGRES: ${some(c.extra)}`);
     for (const [problem, ids] of c.notes) out.push(`    ${problem} (${ids.length}: ${some(ids)})`);
   }
   for (const c of r.otherCollections) out.push(`${c.name.padEnd(22)}${(c.chat ? "not copied: t4a-chat moves it" : "not copied: not this app's").padEnd(26)}${String(c.documents).padStart(7)}`);

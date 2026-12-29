@@ -231,7 +231,7 @@ describe("migrations", () => {
     const tables = await sql`SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1`;
     // Not the chat app's tables: those are t4a-chat's.
     expect(tables.map((t) => t.tablename)).toEqual([
-      "builder_presets", "mk_customer_sync_state", "mk_customers", "portal_agents", "preorder_access", "preorder_campaigns", "preorder_submissions", "schema_migrations", "vat_settings",
+      "builder_presets", "data_move", "mk_customer_sync_state", "mk_customers", "portal_agents", "preorder_access", "preorder_campaigns", "preorder_submissions", "schema_migrations", "vat_settings",
     ]);
     await sql.end();
     await dropDatabase(url);

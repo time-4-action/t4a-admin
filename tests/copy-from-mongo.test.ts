@@ -7,11 +7,11 @@ import path from "node:path";
 import { Decimal128, Long, MongoClient, ObjectId, type Db } from "mongodb";
 import type postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { connect, getSql } from "@/lib/db";
+import { connect, getSql, migrate } from "@/lib/db";
 import { findPreset } from "@/models/builder-preset";
 import { findSubmission } from "@/lib/preorder";
 import { getVatSettings } from "@/lib/vat-settings";
-import { campaigns, editCampaign } from "@/models/preorder-campaign";
+import { campaigns } from "@/models/preorder-campaign";
 import { submissions, updateSubmission } from "@/models/preorder-submission";
 import { COLLECTIONS, copyFromMongo, report } from "@/scripts/copy-from-mongo/copy";
 import { clearDb, count, get, startDb, stopDb } from "./helpers/db";
@@ -117,23 +117,53 @@ describe.skipIf(!URI)("copy from MongoDB", () => {
     expect(report(r, { dryRun: true })).toContain("nothing was written");
   });
 
-  it("run again: the same rows, and what the app changed since is kept", async () => {
+  it("run again: Postgres is equal to MongoDB once more, whatever changed there", async () => {
     await seedAll();
     await copyFromMongo(mongo, sql, { dryRun: false });
     const before = await rowsIn();
     expect((await copyFromMongo(mongo, sql, { dryRun: false })).ok).toBe(true);
     expect(await rowsIn()).toEqual(before);
 
-    await updateSubmission(String(oldSubmission._id), { status: "confirmed" });
-    await editCampaign(await get(campaigns, String(campaignId)), (c) => void (c.title = "Changed"));
-    // Changed in Mongo after the first copy (a trial run before go-live).
+    // Between the first copy and the last: changed, a field removed, deleted, and a grant taken
+    // away and given again, which is a new document for the same customer.
     await mongo.collection("preordersubmissions").updateOne({ _id: newSubmission._id }, { $set: { status: "confirmed", updatedAt: at("2026-08-09") }, $unset: { mkOrder: 1 } });
+    await mongo.collection("builderpresets").deleteOne({ _id: preset._id });
+    await mongo.collection("preorderaccesses").deleteMany({});
+    await mongo.collection("preorderaccesses").insertOne({ _id: new ObjectId(), campaignId, partnerMkId: "p1", partnerName: "Surf Shop 2", ...stamps });
     const r = await copyFromMongo(mongo, sql, { dryRun: false });
-    expect(r.ok).toBe(true);
-    expect([r.collections[0].keptNewer, r.collections[1].keptNewer]).toEqual([1, 1]);
-    expect((await get(campaigns, String(campaignId))).title).toBe("Changed");
-    expect((await get(submissions, String(oldSubmission._id))).status).toBe("confirmed");
+    expect(r.ok, report(r, { dryRun: false })).toBe(true);
     expect(await get(submissions, String(newSubmission._id))).toMatchObject({ status: "confirmed", mkOrder: null });
+    expect((await sql`SELECT 1 FROM builder_presets`).length).toBe(0);
+    expect(await sql`SELECT partner_name FROM preorder_access`).toMatchObject([{ partnerName: "Surf Shop 2" }]);
+  });
+
+  it("a copy that fails leaves the last good one", async () => {
+    await seedAll();
+    await copyFromMongo(mongo, sql, { dryRun: false });
+    const before = await rowsIn();
+    await mongo.collection("preordersubmissions").insertOne({ ...oldSubmission, _id: new ObjectId() });
+    expect((await copyFromMongo(mongo, sql, { dryRun: false })).ok).toBe(false);
+    expect(await rowsIn()).toEqual(before);
+    await mongo.collection("preordersubmissions").deleteOne({ partnerMkId: "p1", seq: { $exists: false }, _id: { $ne: oldSubmission._id } });
+    expect((await copyFromMongo(mongo, sql, { dryRun: false })).ok).toBe(true);
+  });
+
+  it("refuses once the app has started on this Postgres, unless told to overwrite", async () => {
+    await seedAll();
+    await copyFromMongo(mongo, sql, { dryRun: false });
+    await migrate(); // what the app does at start
+    await updateSubmission(String(oldSubmission._id), { status: "confirmed" });
+    for (const dryRun of [true, false]) await expect(copyFromMongo(mongo, sql, { dryRun })).rejects.toThrow("already started");
+    expect((await get(submissions, String(oldSubmission._id))).status).toBe("confirmed");
+    expect((await copyFromMongo(mongo, sql, { dryRun: false, overwrite: true })).ok).toBe(true);
+    expect((await get(submissions, String(oldSubmission._id))).status).toBe("submitted");
+    expect((await copyFromMongo(mongo, sql, { dryRun: false })).ok).toBe(true);
+  });
+
+  it("refuses when there are rows it did not copy", async () => {
+    await getSql()`INSERT INTO vat_settings (id, key, created_at, updated_at) VALUES ('x', 'vat', now(), now())`;
+    await expect(copyFromMongo(mongo, sql, { dryRun: false })).rejects.toThrow("vat_settings has rows this script did not copy");
+    expect((await sql`SELECT id FROM vat_settings`).length).toBe(1);
   });
 
   it("odd fields are listed with their documents, and the document still arrives", async () => {
@@ -192,7 +222,7 @@ describe.skipIf(!URI)("copy from MongoDB", () => {
     const r = await copyFromMongo(mongo, sql, { dryRun: true }).finally(() => (running = false));
     await watch;
     const c = r.collections.find((x) => x.collection === "mkcustomers")!;
-    expect(c).toMatchObject({ documents: 1050, rows: 1047, written: 1047, keptNewer: 0, different: [] });
+    expect(c).toMatchObject({ documents: 1050, rows: 1047, different: [] });
     expect(c.rejected.map((x) => x.id)).toEqual(bad.map((d) => String(d._id)));
     expect(c.rejected[0].reason).toMatch(/^23505: /);
     expect(most).toBeGreaterThan(1);
@@ -212,12 +242,6 @@ describe.skipIf(!URI)("copy from MongoDB", () => {
     expect((await copyFromMongo(mongo, sql, { dryRun: false })).ok).toBe(true);
     expect(await sql`SELECT result_published_to_customer AS v FROM preorder_submissions ORDER BY seq`).toMatchObject([{ v: null }, { v: false }]);
     expect((await get(submissions, String(oldSubmission._id))).resultPublishedToCustomer).toBe(false);
-  });
-
-  it("rows that are only in Postgres fail the check", async () => {
-    await getSql()`INSERT INTO vat_settings (id, key, created_at, updated_at) VALUES ('x', 'vat', now(), now())`;
-    const r = await copyFromMongo(mongo, sql, { dryRun: false });
-    expect([r.ok, r.collections.at(-1)!.extra]).toEqual([false, ["x"]]);
   });
 
   it("starts on an empty database: the copy creates the tables itself", async () => {

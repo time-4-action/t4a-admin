@@ -141,6 +141,13 @@ export function containsPattern(q: string): string {
 // never edit one that has shipped.
 const MIGRATIONS: string[] = [
   /* 1: initial schema, moved from MongoDB */ `
+  -- 'copied': the last copy from MongoDB. 'in_use': the app has started on this database,
+  -- so the copy must not touch it any more.
+  CREATE TABLE data_move (
+    event text PRIMARY KEY,
+    at    timestamptz NOT NULL
+  );
+
   CREATE TABLE builder_presets (
     id            text PRIMARY KEY,
     user_id       text NOT NULL,
@@ -299,7 +306,11 @@ export async function migrate(url = databaseUrl()): Promise<number> {
   // On a connection of its own: a migration, or the wait for another server's, may take long.
   const sql = connect(url, { max: 1, statementSeconds: 300 });
   try {
-    return (await sql.begin(applyMigrations)) as number;
+    return (await sql.begin(async (tx) => {
+      const applied = await applyMigrations(tx);
+      await tx`INSERT INTO data_move (event, at) VALUES ('in_use', now()) ON CONFLICT DO NOTHING`;
+      return applied;
+    })) as number;
   } finally {
     await sql.end({ timeout: 5 });
   }

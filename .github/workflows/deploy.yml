@@ -128,14 +128,12 @@ jobs:
             NEW=${{ env.IMAGE }}:$SHA
             SVC=t4a-admin
 
-            # The image the service runs now is what a failed deploy goes back to; of
-            # a stopped service (a data move), the image it ran before.
-            PREV=""
-            CID=$(docker compose ps -q $SVC 2>/dev/null || true)
-            [ -n "$CID" ] || CID=$(docker compose ps -aq $SVC 2>/dev/null | head -n 1)
-            if [ -n "$CID" ]; then
-              PREV=$(docker inspect --format '{{.Config.Image}}' "$CID")
-            fi
+            # The image the service runs now, or ran when it was stopped, is what
+            # a failed deploy goes back to. `-a` also lists `docker compose run`
+            # containers; those don't count.
+            PREV=$(docker compose ps -aq $SVC 2>/dev/null | xargs -r docker inspect \
+              --format '{{index .Config.Labels "com.docker.compose.oneoff"}} {{.Config.Image}}' |
+              sed -n 's/^False //p' | head -n 1)
             echo "running: ${PREV:-nothing}  deploying: $NEW"
 
             healthy() {
@@ -168,6 +166,18 @@ jobs:
               [ "$i" = 3 ] && exit 1
               echo "pull failed, retrying"; sleep 10
             done
+
+            # For a release that needs work on the server first (docs/deployment.md):
+            # while the file hold-deploy exists, the new image waits here.
+            for i in $(seq 1 120); do
+              [ -e hold-deploy ] || break
+              echo "on hold: $PWD/hold-deploy exists"
+              sleep 5
+            done
+            if [ -e hold-deploy ]; then
+              echo "still on hold after 10 minutes, nothing was changed"
+              exit 1
+            fi
 
             if docker compose up -d --remove-orphans $SVC && healthy && on_commit; then
               echo "healthy on $NEW"
