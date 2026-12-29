@@ -21,7 +21,7 @@ import "server-only";
 // submitting at once therefore produce exactly one transition; the loser never reaches
 // Metakocka.
 
-import { getSql, jsonParam } from "@/lib/db";
+import { connectionLost, errorText, jsonParam, retryLost, transactOnce } from "@/lib/db";
 import {
   findCampaign,
   findSubmission,
@@ -60,7 +60,7 @@ export type SubmitInput = {
   vat?: VatConfig;
 };
 
-export type SubmitError = "locked" | "campaign-not-open" | "min-order" | "invalid" | "vat-missing" | "unpriced";
+export type SubmitError = "unconfirmed" | "locked" | "campaign-not-open" | "min-order" | "invalid" | "vat-missing" | "unpriced";
 
 export type SubmitResult =
   | { ok: true; doc: IPreorderSubmission; dropped: string[]; register: RegisterResult | null }
@@ -72,7 +72,7 @@ export type SubmitResult =
 type Slot = { id: string } | { campaignId: string; partnerMkId: string; seq: number };
 
 async function writeDraft(slot: Slot, set: Partial<IPreorderSubmission>, submitAt: Date | null): Promise<IPreorderSubmission | null> {
-  return (await getSql().begin(async (tx) => {
+  return transactOnce(async (tx) => {
     const now = new Date();
     const values = { ...submissions.columns(tx, submissions.cast(set)), updatedAt: now };
     const revision = tx`submit_revision = preorder_submissions.submit_revision + ${submitAt ? 1 : 0}`;
@@ -95,7 +95,7 @@ async function writeDraft(slot: Slot, set: Partial<IPreorderSubmission>, submitA
       doc.mkOrder = { ...doc.mkOrder!, buyerOrder };
     }
     return doc;
-  })) as IPreorderSubmission | null;
+  });
 }
 
 export async function saveOrSubmitPreorder(input: SubmitInput): Promise<SubmitResult> {
@@ -104,8 +104,8 @@ export async function saveOrSubmitPreorder(input: SubmitInput): Promise<SubmitRe
   const campaignId = campaignDoc._id;
 
   // 1. What THIS partner may order: the effective campaign (hidden rows are gone).
-  const vat = input.vat ?? (await getVatSettings());
-  const effective = await loadEffectiveCampaignForPartner(campaignDoc, partner, { vat });
+  const vat = input.vat ?? (await retryLost(getVatSettings));
+  const effective = await retryLost(() => loadEffectiveCampaignForPartner(campaignDoc, partner, { vat }));
   const flat = flattenRows(effective);
   const validRowIds = new Set(flat.map(({ row }) => row.id));
   const codeByRow = new Map(flat.map(({ row }) => [row.id, row.code]));
@@ -183,7 +183,7 @@ export async function saveOrSubmitPreorder(input: SubmitInput): Promise<SubmitRe
   };
 
   // Which preorder this write goes to (see the header comment).
-  const subs = await partnerSubmissions(campaignId, partner.mkId);
+  const subs = await retryLost(() => partnerSubmissions(campaignId, partner.mkId));
   const lockedResult = (doc: IPreorderSubmission | null): SubmitResult => ({
     ok: false,
     status: 409,
@@ -253,7 +253,19 @@ export async function saveOrSubmitPreorder(input: SubmitInput): Promise<SubmitRe
       mkOrder: { state: "pending", buyerOrder: null, attempts: 1, lastError: null, lockedAt: now, lastAttemptAt: now, lastSeen: null },
     };
   }
-  let doc = await writeDraft(slot, set, submit ? now : null);
+  let doc: IPreorderSubmission | null;
+  try {
+    doc = await writeDraft(slot, set, submit ? now : null);
+  } catch (err) {
+    if (!connectionLost(err)) throw err;
+    console.error("[preorder] could not confirm a write:", errorText(err));
+    return {
+      ok: false,
+      status: 503,
+      error: "unconfirmed",
+      message: `We could not confirm that your preorder was ${submit ? "submitted" : "saved"}. Reload the page to see how it stands before you try again.`,
+    };
+  }
   // No draft there: it was submitted meanwhile.
   if (!doc) {
     const taken = existing ? await findSubmission(existing._id) : (await partnerSubmissions(campaignId, partner.mkId)).find((s) => "seq" in slot && s.seq === slot.seq);
@@ -270,7 +282,14 @@ export async function saveOrSubmitPreorder(input: SubmitInput): Promise<SubmitRe
       partner: partner.mk ?? null,
       now,
     });
-    const fresh = await findSubmission(doc._id);
+    // The preorder is submitted, whatever happens to the database from here on: the answer
+    // must not read as a failure, or it would be sent again.
+    const id = doc._id;
+    const read = () => findSubmission(id);
+    const fresh = await (register.state === "pending" ? read() : retryLost(read)).catch((err) => {
+      if (!connectionLost(err)) throw err;
+      return null;
+    });
     if (fresh) doc = fresh;
   }
 

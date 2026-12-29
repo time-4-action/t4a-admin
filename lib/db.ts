@@ -68,6 +68,53 @@ export function errorText(err: unknown): string {
   return code ? `${code}: ${err.message}` : err.message;
 }
 
+/**
+ * The connection was lost or could not be made: whether the statement ran is unknown.
+ * Codes of the driver, of Node's sockets, and of a server that is going down or starting.
+ */
+export function connectionLost(err: unknown): boolean {
+  const code = String((err as { code?: unknown } | null)?.code ?? "");
+  return /^(CONNECT|CONNECTION)_|^(ECONN\w+|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH)$|^57P0[123]$|^08|^53300$/.test(code);
+}
+
+const RETRY_WAITS_MS = [250, 500, 1000, 2000, 4000];
+
+/** Run again when the connection is lost, for about 8 seconds. Only for work that may run twice. */
+export async function retryLost<T>(work: () => Promise<T>): Promise<T> {
+  for (let i = 0; ; i++) {
+    try {
+      return await work();
+    } catch (err) {
+      if (!connectionLost(err) || i === RETRY_WAITS_MS.length) throw err;
+      await new Promise((r) => setTimeout(r, RETRY_WAITS_MS[i]));
+    }
+  }
+}
+
+/**
+ * A transaction that is done exactly once, also when the connection is lost. When that
+ * happens during COMMIT nobody was told how it ended: Postgres is asked, and only a
+ * transaction that was not committed runs again.
+ */
+export async function transactOnce<T>(work: (tx: postgres.TransactionSql) => Promise<T>): Promise<T> {
+  let sent: { xid: string; result: T } | null = null;
+  return retryLost(async () => {
+    if (sent) {
+      const [{ status }] = await getSql()<{ status: string }[]>`SELECT pg_xact_status(${sent.xid}::xid8) AS status`;
+      if (status === "committed") return sent.result;
+      // The server has not noticed yet that the connection is gone.
+      if (status === "in progress") throw Object.assign(new Error("The transaction has not ended yet"), { code: "CONNECTION_LOST" });
+      sent = null;
+    }
+    return (await getSql().begin(async (tx) => {
+      const result = await work(tx);
+      const [{ xid }] = await tx<{ xid: string }[]>`SELECT pg_current_xact_id()::text AS xid`;
+      sent = { xid, result };
+      return result;
+    })) as T;
+  });
+}
+
 /** A value for a json / jsonb column; null and undefined become SQL NULL. */
 export function jsonParam(sql: Sql, value: unknown, type: "json" | "jsonb" = "jsonb") {
   if (value == null) return null;

@@ -315,9 +315,14 @@ export default function FillClient({
         const dropped: string[] = data.dropped ?? [];
         if (action === "submit") {
           // Reload everything: the frozen sheet and registration state come from the server.
-          const fresh = await load();
-          applyLoad(fresh);
-          const reg = (fresh.submission as PortalSubmission).registration.state;
+          // The preorder is submitted even when that fails, so it must not read as an error.
+          const fresh = await load().catch(() => null);
+          if (fresh) applyLoad(fresh);
+          else {
+            setSubmission(data.submission);
+            setStatus(data.submission.status);
+          }
+          const reg = ((fresh ?? data).submission as PortalSubmission).registration.state;
           setFlash(
             reg === "done"
               ? "Preorder submitted — thank you!"

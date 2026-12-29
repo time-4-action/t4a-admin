@@ -27,7 +27,7 @@ import {
   type SalesOrderInput,
   type SalesOrderLookup,
 } from "@/lib/metakocka";
-import { getSql, jsonParam } from "@/lib/db";
+import { connectionLost, errorText, getSql, jsonParam, retryLost } from "@/lib/db";
 import { findCampaign, findSubmission, REGISTRATION_STALE_MS, snapshotView, toId } from "@/lib/preorder";
 import { allocationFromDocument, orderHash } from "@/lib/preorder-snapshot";
 import { submissions, updateSubmission, type IPreorderSubmission } from "@/models/preorder-submission";
@@ -132,16 +132,17 @@ async function acquireLock(id: string, now: Date): Promise<IPreorderSubmission |
 // Record how a registration attempt ended. Only the named fields of the sync state
 // change. A preorder whose sync state was taken away meanwhile (unlocked as abandoned)
 // is refused: writing the order reference alone would make it read as a hand-pushed
-// order, which customers can see.
+// order, which customers can see. Written again when the connection is lost: Metakocka
+// may have the order by now, and writing the same result twice changes nothing.
 async function finishAttempt(id: string, mkOrder: Record<string, unknown>, mkSalesOrder?: Record<string, unknown>) {
   const sql = getSql();
-  const [row] = await sql<{ done: boolean }[]>`
+  const [row] = await retryLost(() => sql<{ done: boolean }[]>`
     UPDATE preorder_submissions
     SET mk_order = mk_order || ${jsonParam(sql, { ...mkOrder, lockedAt: null })},
         mk_sales_order = CASE WHEN mk_order IS NULL THEN mk_sales_order ELSE coalesce(${jsonParam(sql, mkSalesOrder)}, mk_sales_order) END,
         updated_at = ${new Date()}
     WHERE id = ${id}
-    RETURNING mk_order IS NOT NULL AS done`;
+    RETURNING mk_order IS NOT NULL AS done`);
   if (row && !row.done) throw new Error(`preorder ${id} was unlocked while its Metakocka order was being registered`);
 }
 
@@ -252,19 +253,29 @@ async function buildOrderInput(
   };
 }
 
+type RegisterOptions = { port?: MkOrderPort; lockHeld?: boolean; partner?: MkPartner | null; now?: Date };
+
 // Register the submission's MK sales order — from submit (lock already held by the
-// transition), or as a retry (takes the lock itself). Never creates twice.
-export async function registerSalesOrder(
-  submissionId: string,
-  actor: SubmitActor,
-  opts: { port?: MkOrderPort; lockHeld?: boolean; partner?: MkPartner | null; now?: Date } = {},
-): Promise<RegisterResult> {
+// transition), or as a retry (takes the lock itself). Never creates twice. When the
+// database stays away the record says "pending", also if Metakocka already has the
+// order: once the attempt is stale it can be retried, and the lookup finds that order.
+export async function registerSalesOrder(submissionId: string, actor: SubmitActor, opts: RegisterOptions = {}): Promise<RegisterResult> {
+  try {
+    return await register(submissionId, actor, opts);
+  } catch (err) {
+    if (!connectionLost(err)) throw err;
+    console.error(`[preorder] registration of ${submissionId} not recorded:`, errorText(err));
+    return { state: "pending", error: "The result of the registration could not be saved yet. Try again in a few minutes." };
+  }
+}
+
+async function register(submissionId: string, actor: SubmitActor, opts: RegisterOptions): Promise<RegisterResult> {
   const port = opts.port ?? realMkPort;
   const now = opts.now ?? new Date();
   const id = toId(submissionId);
   if (!id) return { state: "failed", error: "invalid submission id" };
 
-  let doc: IPreorderSubmission | null = await findSubmission(id);
+  let doc: IPreorderSubmission | null = await retryLost(() => findSubmission(id));
   if (!doc) return { state: "failed", error: "submission not found" };
   if (doc.status !== "submitted") return { state: "failed", error: "submission is not submitted" };
   if (doc.mkOrder?.state === "created" && doc.mkSalesOrder?.mkId) {
@@ -295,7 +306,7 @@ export async function registerSalesOrder(
   }
 
   // 2. Not found → create.
-  const built = await buildOrderInput(current, port, opts.partner);
+  const built = await retryLost(() => buildOrderInput(current, port, opts.partner)); // only reads
   if (!built.ok) {
     await markFailed(id, built.error, key);
     return { state: "failed", error: built.error };

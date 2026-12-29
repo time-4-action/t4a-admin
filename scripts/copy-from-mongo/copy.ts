@@ -13,7 +13,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Db, Document } from "mongodb";
 import type postgres from "postgres";
-import { applyMigrations, errorText } from "@/lib/db";
+import { applyMigrations, connectionLost, errorText } from "@/lib/db";
 import { castFields, type Fields, type Issue } from "@/lib/schema";
 import { builderPresets } from "@/models/builder-preset";
 import { mkCustomers, mkCustomerSyncState } from "@/models/mk-customer";
@@ -144,14 +144,12 @@ async function writeBatch(tx: postgres.TransactionSql, table: AnyTable, batch: I
       return;
     } catch (err) {
       const failed = current as Item | null;
-      if (!failed || lostConnection(err)) throw err;
+      if (!failed || connectionLost(err)) throw err;
       r.rejected.push({ id: failed.id, reason: errorText(err) });
       items = items.filter((x) => x !== failed);
     }
   }
 }
-
-const lostConnection = (err: unknown) => /^(CONNECTION_|E[A-Z]+$|57P0)/.test(String((err as { code?: unknown })?.code ?? ""));
 
 async function write(tx: postgres.TransactionSql, table: AnyTable, { id, values, unset }: Item): Promise<"written" | "different" | "kept"> {
   // Every column, so that running it again also clears a value that is gone.

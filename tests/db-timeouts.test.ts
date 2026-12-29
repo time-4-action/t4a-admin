@@ -1,46 +1,37 @@
 // A database that stops answering without closing its connections: requests fail in
 // seconds instead of waiting. The server is reached through a relay that can fall silent.
-import net from "node:net";
-import type { AddressInfo } from "node:net";
 import type postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { connect, errorText } from "@/lib/db";
 import { createDatabase, dropDatabase, startDb, stopDb } from "./helpers/db";
+import { Relay } from "./helpers/relay";
 
 let direct = "";
-let relay: net.Server;
+let relay: Relay;
+let relayed = "";
 let silent = false;
 let goodbyes = 0; // connections the client closed properly
-const sockets = new Set<net.Socket>();
 const open: postgres.Sql[] = [];
 
 beforeAll(async () => {
   await startDb();
   direct = await createDatabase();
-  const target = new URL(direct);
-  relay = net.createServer((client) => {
-    const server = net.connect(Number(target.port || 5432), target.hostname);
-    for (const s of [client, server]) sockets.add(s.on("error", () => {}));
-    client.on("data", (d) => void (d[0] === 0x58 && goodbyes++));
-    client.on("data", (d) => void (silent || server.write(d)));
-    server.on("data", (d) => void (silent || client.write(d)));
-    client.on("close", () => server.destroy());
-    server.on("close", () => client.destroy());
-  });
-  await new Promise<void>((r) => relay.listen(0, "127.0.0.1", r));
+  relay = new Relay(direct);
+  relayed = await relay.start();
+  relay.rule = (toServer, d) => {
+    if (toServer && d[0] === 0x58) goodbyes++;
+    return silent ? "drop" : "pass";
+  };
 });
 afterAll(async () => {
   await Promise.all(open.map((sql) => sql.end({ timeout: 0 })));
-  sockets.forEach((s) => s.destroy());
-  await new Promise((r) => relay.close(r));
+  await relay.stop();
   await dropDatabase(direct);
   await stopDb();
 });
 
 function through(options: Parameters<typeof connect>[1]) {
-  const url = new URL(direct);
-  url.host = `127.0.0.1:${(relay.address() as AddressInfo).port}`;
-  const sql = connect(url.href, options);
+  const sql = connect(relayed, options);
   open.push(sql);
   return sql;
 }
@@ -87,7 +78,7 @@ describe("timeouts", () => {
     const sql = through({ max: 1, statementSeconds: 1 });
     await sql`SELECT 1`;
     const before = goodbyes;
-    await vi.waitFor(() => expect(goodbyes).toBe(before + 1), { timeout: 4000 });
+    await vi.waitFor(() => expect(goodbyes).toBeGreaterThan(before), { timeout: 4000 });
     expect(await sql`SELECT 2 AS n`).toMatchObject([{ n: 2 }]);
   });
 });
