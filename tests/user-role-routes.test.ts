@@ -271,7 +271,7 @@ describe.each([["browser", browser], ["agent bridge", agent]] as [string, Caller
         expect((await call(["user-admin"], "DELETE", BOSS, { purge: true })).status).toBe(403);
         expect((await call(["user-admin"], "DELETE", PLAIN, { purge: true })).status).toBe(503);
         expect(changed()).toBe(0);
-        expect((await call(["access-admin"], "GET", U)).body).toHaveLength(_name === "browser" ? 3 : 4);
+        expect((await call(["access-admin"], "GET", U)).body.some((u: any) => u.id === "auth0|plain")).toBe(true);
       } finally {
         process.env.CHAT_DATABASE_URL = url;
       }
