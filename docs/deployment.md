@@ -13,7 +13,7 @@ image on GitHub Actions with the commit SHA baked in as `APP_VERSION`, pushes
 Registry, then SSHes to the VM as `deploy` and, in
 `/data/stack/apps/time-4-action/admin`:
 
-1. records the image the running `t4a-admin` container uses;
+1. records the image the `t4a-admin` container uses, also when it is stopped;
 2. logs in to `ghcr.io` with the job's own `GITHUB_TOKEN` (valid only while the
    job runs; logged out again on exit, so the VM stores no registry
    credential), `docker compose pull t4a-admin` (three attempts) and `docker compose up -d`
@@ -102,30 +102,28 @@ Where this document says `/data/stack/apps/time-4-action/admin` or nginx, that w
 ## Moving from MongoDB to Postgres (once)
 
 The app does not read MongoDB any more; `scripts/copy-from-mongo` copies its eight
-collections. AI usage, limits and conversations are t4a-chat's to move. Move both apps in
+collections. AI usage, limits and conversations are t4a-chat's to move. Both apps move in
 the same window: a limit set in one database is not seen by a chat app on the other.
+
+Commands are for the server, with a user that may use Docker.
 
 **Before** (nothing changes for users)
 
-1. On the server: `sh /srv/postgres/new-app-db.sh t4a-admin`. Put the printed `DATABASE_URL`
-   into `/srv/admin/.env.local`. Keep `MONGODB_URI` there for the copy and the way back.
-2. When t4a-chat's tables exist, give this app's role access to them (in t4a-chat's database):
-
-   ```sql
-   GRANT CONNECT ON DATABASE "<chat database>" TO "t4a-admin";
-   GRANT USAGE ON SCHEMA public TO "t4a-admin";
-   GRANT SELECT, DELETE ON conversations, user_usage TO "t4a-admin";
-   GRANT SELECT, INSERT, UPDATE, DELETE ON user_limits TO "t4a-admin";
-   ```
-
-   and add `CHAT_DATABASE_URL` (the same user and password, t4a-chat's database name).
+1. `sh /srv/postgres/new-app-db.sh t4a-admin` prints a `DATABASE_URL`. Put it into
+   `/srv/admin/.env.local`, and once more as `CHAT_DATABASE_URL` with `/t4a-chat` at the end
+   instead of `/t4a-admin`. `MONGODB_URI` stays, for the copy and the way back.
+2. Replace `/srv/admin/docker-compose.yaml` with `deploy/docker-compose.t4a.yaml`. It adds the
+   `db` network and keeps `mongo`, so both the new and the previous image can run with it.
 3. `npm run build:copy` in this repository and put `dist/copy-from-mongo.cjs` into `/srv/admin/`.
    It is one file and needs only Node.
-4. A dry run. It does everything, checks included, and writes nothing:
+4. A dry run. It does everything, checks included, and writes nothing. The copy gets the two
+   database addresses and no other setting:
 
    ```bash
    cd /srv/admin
-   copy() { docker run --rm --network db --network mongo --env-file .env.local \
+   value() { sed -n "s/^$1=//p" .env.local | tail -n 1 | tr -d '\r' | sed -E "s/^([\"'])(.*)\1\$/\2/"; }
+   copy() { MONGODB_URI=$(value MONGODB_URI) DATABASE_URL=$(value DATABASE_URL) \
+     docker run --rm --network db --network mongo -e MONGODB_URI -e DATABASE_URL \
      -v "$PWD/copy-from-mongo.cjs:/copy.cjs:ro" node:20-alpine node /copy.cjs "$@"; }
    copy --dry-run; echo "exit $?"
    ```
@@ -133,22 +131,63 @@ the same window: a limit set in one database is not seen by a chat app on the ot
    Read what it lists under each collection: fields the app does not know, missing or odd
    values, with the ids of the documents. A document that cannot be stored ends in
    `FAILED` and exit code 1; fix it in MongoDB first.
+5. The same preparation for t4a-chat (its `docs/deployment.md`), with its own dry run.
 
-**Go-live** (admin and customer portal are down from step 1 to 4)
+**Go-live: one order for both apps** (both are down from step 2 until their deploy in step 6)
 
-1. `cp docker-compose.yaml docker-compose.mongo.yaml`, then `docker compose stop t4a-admin`, so
-   that no preorder is written to MongoDB any more.
-2. `copy; echo "exit $?"` must say `OK`, with equal numbers on every line, and exit 0.
-3. Replace `docker-compose.yaml` with `deploy/docker-compose.t4a.yaml` (network `db`).
-4. Merge. The deploy starts the new version.
-5. Check: `/healthz`; the preorder list, one campaign with its prices, one submission with its
-   Metakocka order; the customer directory; a saved build; the AI dashboard. Compare the
-   preorder count with the copy's `preordersubmissions` line.
+1. Write down the images that run now, for the way back:
+
+   ```bash
+   (cd /srv/admin && docker inspect --format '{{.Config.Image}}' $(docker compose ps -q t4a-admin) | tee previous-image)
+   (cd /srv/chat && docker inspect --format '{{.Config.Image}}' $(docker compose ps -q ai-agent-ui) | tee previous-image)
+   ```
+
+   Each must print one image with a commit SHA.
+2. Stop both, so that nothing is written to MongoDB any more:
+
+   ```bash
+   (cd /srv/admin && docker compose stop t4a-admin)
+   (cd /srv/chat && docker compose stop ai-agent-ui)
+   ```
+3. t4a-chat's copy (the command is in its `docs/deployment.md`). It must end with `OK` and exit 0.
+   It also creates the tables that the next step needs.
+4. Give this app's role access to t4a-chat's three tables:
+
+   ```bash
+   cd /srv/postgres && docker compose exec -T postgres psql -U postgres -d t4a-chat -v ON_ERROR_STOP=1 <<'EOF'
+   GRANT CONNECT ON DATABASE "t4a-chat" TO "t4a-admin";
+   GRANT USAGE ON SCHEMA public TO "t4a-admin";
+   GRANT SELECT, DELETE ON conversations, user_usage TO "t4a-admin";
+   GRANT SELECT, INSERT, UPDATE, DELETE ON user_limits TO "t4a-admin";
+   EOF
+   ```
+5. This app's copy: `cd /srv/admin`, then `copy; echo "exit $?"` (from "Before", step 4). It must say
+   `OK`, with equal numbers on every line, and exit 0.
+6. Merge t4a-chat and wait for its deploy, then merge t4a-admin.
+7. Check: `/healthz`; the preorder list, one campaign with its prices, one submission with its
+   Metakocka order; the customer directory; a saved build; the AI dashboard and a user's
+   conversations. Compare the preorder count with the copy's `preordersubmissions` line.
 
 Never run the copy again once people work on the new version: it would bring back what they
 have deleted.
 
-**Way back:** `docker compose stop t4a-admin`, put `docker-compose.mongo.yaml` back, and start the
-previous image (`APP_IMAGE=ghcr.io/time-4-action/t4a-admin:<previous sha> docker compose up -d
-t4a-admin`). The copy does not change MongoDB, so it is as it was at go-live. Preorders and
-edits made since then are only in Postgres and have to be carried over by hand, so decide early.
+**Way back.** A deploy that fails its health check goes back to the previous image by itself, also
+after the stop in step 2. By hand, for both apps together:
+
+```bash
+(cd /srv/admin && APP_IMAGE=$(cat previous-image) docker compose up -d t4a-admin)
+(cd /srv/chat && APP_IMAGE=$(cat previous-image) docker compose up -d ai-agent-ui)
+curl -fsS http://127.0.0.1:3005/healthz; curl -fsS http://127.0.0.1:3003/healthz
+```
+
+The copy does not change MongoDB, so it is as it was at go-live. Preorders and edits made
+since then are only in Postgres and have to be carried over by hand, so decide early. Before a
+second try, empty this app's tables, or the copy keeps the newer rows and reports the extra ones:
+
+```bash
+cd /srv/postgres && docker compose exec -T postgres psql -U postgres -d t4a-admin -v ON_ERROR_STOP=1 -c \
+  'TRUNCATE builder_presets, mk_customer_sync_state, mk_customers, portal_agents, preorder_access, preorder_campaigns, preorder_submissions, vat_settings'
+```
+
+Once it has proved itself, remove `MONGODB_URI`, `copy-from-mongo.cjs` and the `mongo` network on
+the server, and the copy script with its test here.

@@ -128,9 +128,11 @@ jobs:
             NEW=${{ env.IMAGE }}:$SHA
             SVC=t4a-admin
 
-            # The image the service runs now is what a failed deploy goes back to.
+            # The image the service runs now is what a failed deploy goes back to; of
+            # a stopped service (a data move), the image it ran before.
             PREV=""
             CID=$(docker compose ps -q $SVC 2>/dev/null || true)
+            [ -n "$CID" ] || CID=$(docker compose ps -aq $SVC 2>/dev/null | head -n 1)
             if [ -n "$CID" ]; then
               PREV=$(docker inspect --format '{{.Config.Image}}' "$CID")
             fi

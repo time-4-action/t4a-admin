@@ -22,6 +22,9 @@ services:
     networks:
       - edge
       - db
+      # Only for the way back to the image that used MongoDB (docs/deployment.md, "Moving from
+      # MongoDB"). Remove it, here and below, with MONGODB_URI once Postgres has proved itself.
+      - mongo
     labels:
       - traefik.enable=true
       - traefik.docker.network=edge
@@ -37,4 +40,6 @@ networks:
   edge:
     external: true
   db:
+    external: true
+  mongo:
     external: true
