@@ -104,7 +104,8 @@ Where this document says `/data/stack/apps/time-4-action/admin` or nginx, that w
 
 The apps do not read MongoDB any more. Each has a script that copies its own collections: this one the eight of
 `scripts/copy-from-mongo`, t4a-chat's the conversations, usage, limits and settings. They move in one go,
-because this app reads t4a-chat's database and sets the limits in it. **This is the full order for both.**
+because this app reads t4a-chat's database and sets the limits in it. **This is the full order for both**;
+t4a-chat's `docs/deployment.md` explains its own parts.
 
 The data is copied while the old apps run, and again after they have stopped. The new images are on the server
 before the stop. So the apps are down only from step 9 to step 11 (chat) and step 12 (admin).
@@ -112,7 +113,8 @@ before the stop. So the apps are down only from step 9 to step 11 (chat) and ste
 Keep to these, whatever happens:
 
 - `previous-image` is written once, in step 4, and never again: later it would name the new image.
-- No deploy by hand and no other merge in either repository between step 4 and step 12.
+- No deploy by hand and no other merge in either repository from step 4 until both apps are checked. That
+  includes dependency updates (in this repository #53).
 - The old t4a-admin never runs next to the new t4a-chat: it would show old usage and set limits that t4a-chat
   does not see. So the way back is always for both.
 - Never `--overwrite` while a new version runs: what people wrote in it would be lost.
@@ -163,12 +165,18 @@ Keep to these, whatever happens:
 5. `copy chat --dry-run` and `copy admin --dry-run` do everything and write nothing. Read what they list: fields
    the apps do not know, missing or odd values, documents that cannot be stored. Those have to be corrected in
    MongoDB first.
-6. The real ones. Each must end with `OK` and `exit 0`; the second run for t4a-chat shows that a repeat works.
+6. The real ones. Each must end with `OK` and `exit 0`; the second run for t4a-chat shows that the one after the
+   stop will be accepted.
 
    ```bash
-   copy chat; copy chat; copy admin
+   time copy chat; copy chat; time copy admin
    ```
-7. t4a-chat's tables exist now. Give t4a-admin its rights on three of them; it must answer `GRANT` four times:
+
+   Note the times: steps 9 to 12 have to fit into the 10 minutes of the hold, and these two copies are the
+   longest part. When they take more than 4 minutes together, stop here and raise the wait and
+   `command_timeout` in both `deploy.yml` first.
+7. t4a-chat's tables exist now. Give t4a-admin its rights on three of them; it must answer `GRANT` four times. This
+   is done once: the later copies replace the rows, not the tables.
 
    ```bash
    (cd /srv/postgres && docker compose exec -T postgres psql -U postgres -d t4a-chat -v ON_ERROR_STOP=1) <<'EOF'
@@ -221,12 +229,17 @@ Keep to these, whatever happens:
     copy's `preordersubmissions` line.
 
 **When the hold runs out while the apps are stopped**, CI's run ends red and the app stays down. Start the new
-version by hand, t4a-chat first (steps 10 to 12 stay the same otherwise):
+version by hand, after the final copies ended with `OK` and `exit 0`, t4a-chat first. `ready` prints the merge
+commit; the checks are those of steps 11 and 12.
 
 ```bash
-cd /srv/chat && rm -f hold-deploy && APP_IMAGE=$CHAT docker compose up -d ai-agent-ui
-cd /srv/admin && rm -f hold-deploy && APP_IMAGE=$ADMIN docker compose up -d t4a-admin
+(cd /srv/chat && rm -f hold-deploy && APP_IMAGE=$CHAT docker compose up -d ai-agent-ui); ready 3003 chat ai-agent-ui
+(cd /srv/admin && rm -f hold-deploy && APP_IMAGE=$ADMIN docker compose up -d t4a-admin); ready 3005 admin t4a-admin
 ```
+
+**When CI, a pull or a final copy fails after the stop** and it can't be solved in a few minutes: nothing starts
+the apps again by itself. Start both old images by hand, with the commands of the way back. Before step 11
+nothing is lost by that.
 
 **The way back**, always for both apps:
 
@@ -234,6 +247,7 @@ cd /srv/admin && rm -f hold-deploy && APP_IMAGE=$ADMIN docker compose up -d t4a-
 touch /srv/chat/hold-deploy /srv/admin/hold-deploy
 (cd /srv/chat && APP_IMAGE=$(cat previous-image) docker compose up -d ai-agent-ui)
 (cd /srv/admin && APP_IMAGE=$(cat previous-image) docker compose up -d t4a-admin)
+sleep 10; curl -fsS http://127.0.0.1:3003/healthz; curl -fsS http://127.0.0.1:3005/healthz
 ```
 
 Never leave `APP_IMAGE` out here: without it Compose takes `:latest`, which is the new version. A deploy whose
@@ -242,12 +256,20 @@ release t4a-admin; run the commands above. After t4a-admin did that, stop it at 
 (`cd /srv/admin && docker compose stop t4a-admin`) and repair it, or take both back.
 
 The copies do not change MongoDB, so it is as it was in step 9. What people wrote after that is only in Postgres
-and does not come along, so decide early. `main` still holds the new versions, and the next merge or re-run would
-put them live again: keep both `hold-deploy` files until the merges are reverted on `main`
-(`git revert -m 1 <merge commit>`, through a pull request), and remove them before those are merged. To try again,
-revert the reverts on a branch and start at step 3. `previous-image` is still right if no other version went
-live in between; otherwise delete it before step 4. The first copies are then `copy chat --overwrite` and
-`copy admin --overwrite`, because each script refuses once its app has started on Postgres.
+and does not come along, so decide early.
+
+`main` still holds the new versions, and any merge or re-run would put them live again, with old data. So before
+anything else is merged, revert the two merges (`git revert -m 1 <merge commit>`, through a pull request in each
+repository). Keep both `hold-deploy` files until then and remove each just before its revert is merged.
+
+To try again, revert the reverts on a branch and start at step 3. Delete both `previous-image` files before
+step 4: the old code now runs from the images of the reverts. Every copy, the dry runs and the final ones too, now
+needs `--overwrite` (`copy chat --overwrite`, `copy admin --overwrite`), because the apps have started on Postgres
+before. t4a-chat's refuses for 3 minutes after its new version last ran.
+
+**After trouble with the database**, now or later: a preorder that stays on "Registering" for more than 3 minutes
+or says that its registration failed may have its order in Metakocka already. Retry it on its page: that looks the
+order up and links it. Do not unlock it first.
 
 **Once it has proved itself**, remove `MONGODB_URI`, `copy-from-mongo.cjs`, `docker-compose.mongo.yaml`,
 `previous-image` and the `mongo` network on the server, and here the copy script with its test, the `mongodb` and

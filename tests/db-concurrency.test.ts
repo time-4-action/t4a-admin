@@ -7,7 +7,7 @@ import { genShareToken, ensureShareToken, findCampaign, findSubmission } from "@
 import { patchSubmission } from "@/lib/preorder-admin";
 import { applyTerms } from "@/lib/agent-preorder-terms";
 import { deleteCustomerRule, upsertCustomerRule, upsertMarket } from "@/lib/preorder-markets";
-import { publishResult, readSubmissionOrder, registerSalesOrder } from "@/lib/preorder-mk";
+import { publishResult, readSubmissionOrder, registerSalesOrder, unlockUnregistered } from "@/lib/preorder-mk";
 import { mkCustomers } from "@/models/mk-customer";
 import { campaigns, deleteCampaign, editCampaign, savePriceBooks } from "@/models/preorder-campaign";
 import { grantAccess, accessGrants } from "@/models/preorder-access";
@@ -143,9 +143,10 @@ describe("one preorder, several writers", () => {
   it("an order registered for a preorder that was unlocked meanwhile is not attached to the draft", async () => {
     const s = await makeSub({ mkOrder: { state: "pending", attempts: 1, lockedAt: new Date(Date.now() - 10 * 60_000) } });
     const port = new MkFake();
-    // Metakocka answers the abandoned attempt's lookup only after the admin unlocked.
+    // Metakocka answers the abandoned attempt's lookup only after the admin unlocked, when
+    // it did not have the order yet.
     port.getByBuyerOrder = async () => {
-      await patchSubmission(s._id, { status: "draft", detachOrder: {} }, ADMIN);
+      expect(await unlockUnregistered(await get(submissions, s._id), ADMIN, { port: new MkFake() })).toEqual({ ok: true });
       return { status: "ok", order: { mkId: "mk-9", countCode: "PP-9" } as never };
     };
     await expect(registerSalesOrder(s._id, ADMIN, { port, lockHeld: true })).rejects.toThrow("was unlocked");
