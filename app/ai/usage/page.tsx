@@ -231,7 +231,7 @@ export default function UsagePage() {
               </Table>
             </div>
           </>
-        ) : filtered.length === 0 ? (
+        ) : unavailable ? null : filtered.length === 0 ? (
           <div className="border border-border rounded-xl py-20 text-center text-[13px] text-muted-foreground">
             No rows match the current filters.
           </div>
