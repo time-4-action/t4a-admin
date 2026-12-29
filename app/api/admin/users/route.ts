@@ -5,10 +5,26 @@ import { getMgmtClient } from "@/lib/mgmt";
 import { listAllUsers, getRolesByUserId } from "@/lib/auth0-mgmt";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
 import { isDevRole } from "@/lib/ai-role";
+import { canSee } from "@/lib/access";
+import { refuse, requireSection } from "@/lib/route-guard";
+import { newUserFields } from "@/lib/user-fields";
 import { NextRequest, NextResponse } from "next/server";
 
+// The user list. The Users section gets everything; Assign Access only who the people are
+// and which roles they hold.
 export async function GET() {
+  const caller = await requireSection("general", "access");
+  if (caller instanceof NextResponse) return caller;
   try {
+    if (!canSee(caller, "general")) {
+      const [people, { rolesByUser }] = await Promise.all([listAllUsers(), getRolesByUserId()]);
+      return NextResponse.json(
+        people
+          .map((u) => ({ id: u.user_id, name: u.name, email: u.email, roles: rolesByUser.get(u.user_id) ?? [] }))
+          .filter((u) => !u.roles.some(isDevRole)),
+      );
+    }
+
     await connectDB();
 
     // Roles are resolved via a single inverted walk over the (few) roles rather
@@ -45,16 +61,17 @@ export async function GET() {
   }
 }
 
+// Create a user: { name, username, email, password }.
 export async function POST(req: NextRequest) {
+  const caller = await requireSection("general");
+  if (caller instanceof NextResponse) return caller;
+  const parsed = newUserFields(await req.json().catch(() => null));
+  if (!parsed.ok) return refuse(parsed.error, 400);
   try {
-    const { name, username, email, password, connection } = await req.json();
     const mgmt = getMgmtClient();
     const created = await mgmt.users.create({
-      connection: connection ?? process.env.AUTH0_DB_CONNECTION ?? "Username-Password-Authentication",
-      name,
-      username,
-      email,
-      password,
+      connection: process.env.AUTH0_DB_CONNECTION ?? "Username-Password-Authentication",
+      ...parsed.fields,
     });
     invalidateAuth0Cache();
     return NextResponse.json(created, { status: 201 });

@@ -3,8 +3,7 @@ import { auth0 } from "@/lib/auth";
 import {
   rolesFromIdToken,
   hasAnyAccess,
-  sectionForPath,
-  canSee,
+  canOpen,
   isPortalPath,
   isAgentApiPath,
 } from "@/lib/access";
@@ -71,9 +70,13 @@ export async function proxy(req: NextRequest) {
     return Response.redirect(new URL("/portal", req.nextUrl.origin));
   }
 
-  // Admin, but lacks the role this specific section requires.
-  const section = sectionForPath(req.nextUrl.pathname);
-  if (section && !canSee(roles, section)) {
+  // Admin, but without the role this path needs, or a path nobody wrote a rule for.
+  // API callers get a real 403: a redirect would end in the /forbidden page with a 200,
+  // which a page reads as "saved".
+  if (!canOpen(roles, req.nextUrl.pathname, req.method)) {
+    if (req.nextUrl.pathname.startsWith("/api/")) {
+      return NextResponse.json({ error: "You don't have access to this." }, { status: 403 });
+    }
     return Response.redirect(new URL("/forbidden", req.nextUrl.origin));
   }
 

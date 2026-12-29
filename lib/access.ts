@@ -63,71 +63,132 @@ export function isSuperAdmin(roles: string[]): boolean {
   return roles.includes("admin");
 }
 
-// A role is "privileged" if holding it grants any admin-portal access. These
-// roles may only be assigned/removed by a super-admin — otherwise an
-// access-admin could grant themselves "admin" and escalate. Matched by name so
-// a freshly-created role with one of these names is caught too.
-export function isPrivilegedRoleName(name: string): boolean {
-  return ALL_ADMIN_ROLES.includes(name);
+// Role names as they are compared: trimmed, without case.
+export function normalizeRoleName(name: string): string {
+  return name.normalize("NFKC").trim().toLowerCase();
 }
 
-// Maps a request path to the section that guards it. Pages and the clearly
-// section-specific API routes are listed; shared endpoints (e.g.
-// /api/admin/users, used by Users / Assign Access / AI Access alike) are left
-// unmapped so any admin role may call them — page gating already hides them.
-// Order is most-specific-first.
-export const ROUTE_RULES: { prefix: string; section: SectionKey }[] = [
-  // Access-management pages are STRICT super-admin only — mapped to the
-  // admin-only "system" section. These must precede the broader section
-  // prefixes below so the more-specific /<section>/access path wins.
-  { prefix: "/roles/super-admins", section: "system" },
-  { prefix: "/ai/access", section: "system" },
-  { prefix: "/warranty/access", section: "system" },
-  { prefix: "/partners/access", section: "system" },
-  { prefix: "/automation/access", section: "system" },
-  { prefix: "/builder/access", section: "system" },
-  { prefix: "/documents/access", section: "system" },
-  { prefix: "/preorder/access", section: "system" },
-  { prefix: "/customers/access", section: "system" },
+const PRIVILEGED = new Set(ALL_ADMIN_ROLES.map(normalizeRoleName));
+
+// A role is "privileged" if holding it grants any admin-portal access. Only a
+// super-admin may assign, remove, create, rename, delete or change one. Matched by
+// name so a freshly-created role with one of these names is caught too. The tenant is
+// shared: every role ending in "-admin" is an admin role in one of the other apps.
+export function isPrivilegedRoleName(name: string): boolean {
+  const normalized = normalizeRoleName(name);
+  return PRIVILEGED.has(normalized) || normalized.endsWith("-admin");
+}
+
+// Which section guards a path. ONE list for the browser (lib/proxy.ts) and the agent
+// bridge (lib/agent-bridge.ts), most specific first; the first rule that matches path
+// and method decides.
+//
+//   path      "*" stands for exactly one segment. A path ending in "/**" also matches
+//             everything below it.
+//   sections  holding any ONE of them is enough. ANY_ADMIN = every admin role.
+//   methods   absent = all. HEAD counts as GET.
+//
+// A path without a rule is REFUSED: an API for everyone, a page for everyone but a
+// super-admin (who gets the not-found page). tests/access-rules.test.ts fails when a page
+// or a route's method has no rule.
+export const ANY_ADMIN = "any-admin" as const;
+
+export type AccessRule = {
+  path: string;
+  sections: readonly SectionKey[] | typeof ANY_ADMIN;
+  methods?: readonly string[];
+};
+
+export const ACCESS_RULES: AccessRule[] = [
+  // Shared pages: the home page, the old addresses that redirect to the AI pages (which
+  // have their own rule), and static files.
+  { path: "/", sections: ANY_ADMIN },
+  { path: "/dashboard", sections: ANY_ADMIN },
+  { path: "/usage", sections: ANY_ADMIN },
+  { path: "/_next/**", sections: ANY_ADMIN },
+  { path: "/patrik-components.js", sections: ANY_ADMIN },
+
+  // Access-management pages are STRICT super-admin only — mapped to the admin-only
+  // "system" section, before the broader section rules below.
+  { path: "/roles/super-admins/**", sections: ["system"] },
+  { path: "/ai/access/**", sections: ["system"] },
+  { path: "/warranty/access/**", sections: ["system"] },
+  { path: "/partners/access/**", sections: ["system"] },
+  { path: "/automation/access/**", sections: ["system"] },
+  { path: "/builder/access/**", sections: ["system"] },
+  { path: "/documents/access/**", sections: ["system"] },
+  { path: "/preorder/access/**", sections: ["system"] },
+  { path: "/customers/access/**", sections: ["system"] },
   // pages
-  { prefix: "/warranty", section: "warranty" },
-  { prefix: "/partners", section: "partners" },
-  { prefix: "/automation", section: "automation" },
-  { prefix: "/builder", section: "builder" },
-  { prefix: "/documents", section: "documents" },
-  { prefix: "/preorder", section: "preorder" },
-  { prefix: "/customers", section: "customers" },
-  { prefix: "/roles", section: "access" },
-  { prefix: "/ai", section: "ai" },
-  { prefix: "/users", section: "general" },
-  { prefix: "/settings", section: "system" },
-  // section-specific API routes
-  { prefix: "/api/builder", section: "builder" },
-  { prefix: "/api/warranty", section: "warranty" },
-  { prefix: "/api/partners", section: "partners" },
-  { prefix: "/api/automation", section: "automation" },
-  { prefix: "/api/admin/documents", section: "documents" },
+  { path: "/warranty/**", sections: ["warranty"] },
+  { path: "/partners/**", sections: ["partners"] },
+  { path: "/automation/**", sections: ["automation"] },
+  { path: "/builder/**", sections: ["builder"] },
+  { path: "/documents/**", sections: ["documents"] },
+  { path: "/preorder/**", sections: ["preorder"] },
+  { path: "/customers/**", sections: ["customers"] },
+  { path: "/roles/**", sections: ["access"] },
+  { path: "/ai/**", sections: ["ai"] },
+  { path: "/users/**", sections: ["general"] },
+  { path: "/settings/**", sections: ["system"] },
+
+  // section API routes
+  { path: "/api/builder/**", sections: ["builder"] },
+  { path: "/api/warranty/**", sections: ["warranty"] },
+  { path: "/api/partners/**", sections: ["partners"] },
+  { path: "/api/automation/**", sections: ["automation"] },
+  { path: "/api/admin/documents/**", sections: ["documents"] },
   // The directory endpoints serve the Customers section too (before the broader
   // /api/admin/preorder rule).
-  { prefix: "/api/admin/preorder/customers", section: "customers" },
-  { prefix: "/api/admin/portal", section: "customers" },
-  { prefix: "/api/admin/preorder", section: "preorder" },
-  { prefix: "/api/admin/roles", section: "access" },
-  { prefix: "/api/admin/resource-servers", section: "access" },
-  { prefix: "/api/admin/stats", section: "ai" },
-  { prefix: "/api/admin/usage", section: "ai" },
+  { path: "/api/admin/preorder/customers/**", sections: ["customers"] },
+  { path: "/api/admin/portal/**", sections: ["customers"] },
+  { path: "/api/admin/preorder/**", sections: ["preorder"] },
+  { path: "/api/admin/roles/**", sections: ["access"] },
+  { path: "/api/admin/resource-servers/**", sections: ["access"] },
+  { path: "/api/admin/stats/**", sections: ["ai"] },
+  { path: "/api/admin/usage/**", sections: ["ai"] },
+
+  // The caller's own id.
+  { path: "/api/admin/me", sections: ANY_ADMIN, methods: ["GET"] },
+
+  // Users: every route and method by itself, on purpose without a "/**" rule. The
+  // Access section reads the list (fewer fields, see the route) and who holds which
+  // role; assigning roles is Access only.
+  { path: "/api/admin/users", sections: ["general", "access"], methods: ["GET"] },
+  { path: "/api/admin/users", sections: ["general"], methods: ["POST"] },
+  { path: "/api/admin/users/*", sections: ["general"], methods: ["PATCH", "DELETE"] },
+  { path: "/api/admin/users/*/send-password-reset", sections: ["general"], methods: ["POST"] },
+  { path: "/api/admin/users/*/conversations", sections: ["general"], methods: ["GET"] },
+  { path: "/api/admin/users/*/limit", sections: ["general", "ai"], methods: ["PUT"] },
+  { path: "/api/admin/users/*/roles", sections: ["general", "access"], methods: ["GET"] },
+  { path: "/api/admin/users/*/roles", sections: ["access"], methods: ["PATCH"] },
 ];
 
-export function sectionForPath(pathname: string): SectionKey | null {
-  const rule = ROUTE_RULES.find(
-    (r) => pathname === r.prefix || pathname.startsWith(r.prefix + "/")
-  );
-  return rule ? rule.section : null;
+function matches(rule: AccessRule, segments: string[], method: string): boolean {
+  if (rule.methods && !rule.methods.includes(method)) return false;
+  const below = rule.path.endsWith("/**");
+  const want = (below ? rule.path.slice(0, -3) : rule.path).split("/").slice(1);
+  if (below ? segments.length < want.length : segments.length !== want.length) return false;
+  return want.every((w, i) => (w === "*" ? segments[i] !== "" : w === segments[i]));
+}
+
+/** The rule that guards a path, or null when there is none. */
+export function ruleForPath(pathname: string, method = "GET"): AccessRule | null {
+  const segments = pathname.split("/").slice(1);
+  const m = method.toUpperCase();
+  return ACCESS_RULES.find((r) => matches(r, segments, m === "HEAD" ? "GET" : m)) ?? null;
+}
+
+/** May someone with these roles open this path with this method? */
+export function canOpen(roles: string[], pathname: string, method = "GET"): boolean {
+  const rule = ruleForPath(pathname, method);
+  if (!rule) return isSuperAdmin(roles) && !pathname.startsWith("/api/");
+  return rule.sections === ANY_ADMIN ? hasAnyAccess(roles) : rule.sections.some((s) => canSee(roles, s));
 }
 
 // The B2B customer portal. These paths are open to ANY authenticated user (they
 // are not admin-gated): a customer's identity is their email, matched to a
-// Metakocka partner inside the portal itself. Not listed in ROUTE_RULES.
+// Metakocka partner inside the portal itself. Not listed in ACCESS_RULES.
 export function isPortalPath(pathname: string): boolean {
   return (
     pathname === "/portal" ||

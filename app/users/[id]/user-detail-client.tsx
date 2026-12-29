@@ -432,12 +432,15 @@ export function UserDetailSidebar({
   allRoles,
   currentRoles,
   canViewAs = false,
+  canAssign = false,
 }: {
   user: { id: string; name: string; email: string; picture?: string; limit: LimitDoc };
   allRoles: Role[];
   currentRoles: Role[];
   // Super-admin only: shows the "view the portal as this user" card.
   canViewAs?: boolean;
+  // Holders of the Access section: shows the "Access" card.
+  canAssign?: boolean;
 }) {
   const router = useRouter();
   const { currency, toDisplay, toUsd } = useCurrency();
@@ -452,6 +455,7 @@ export function UserDetailSidebar({
   const [editError, setEditError] = useState("");
   const [resetting, setResetting] = useState(false);
   const [resetSent, setResetSent] = useState(false);
+  const [rolesError, setRolesError] = useState("");
 
   async function saveEdit() {
     setEditSaving(true);
@@ -476,12 +480,17 @@ export function UserDetailSidebar({
 
   async function sendPasswordReset() {
     setResetting(true);
-    await fetch(`/api/admin/users/${encodeURIComponent(user.id)}/send-password-reset`, {
+    const res = await fetch(`/api/admin/users/${encodeURIComponent(user.id)}/send-password-reset`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email }),
     });
     setResetting(false);
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setEditError(data.error ?? "The email was not sent.");
+      return;
+    }
     setResetSent(true);
     setTimeout(() => setResetSent(false), 3000);
   }
@@ -545,14 +554,20 @@ export function UserDetailSidebar({
 
   async function saveRoles() {
     setRolesSaving(true);
+    setRolesError("");
     const assign = activeIds.filter((r) => !originalIds.includes(r));
     const remove = originalIds.filter((r) => !activeIds.includes(r));
-    await fetch(`/api/admin/users/${encodeURIComponent(user.id)}/roles`, {
+    const res = await fetch(`/api/admin/users/${encodeURIComponent(user.id)}/roles`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ assign, remove }),
     });
     setRolesSaving(false);
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setRolesError(data.error ?? "Failed to save");
+      return;
+    }
     setRolesSaved(true);
     setTimeout(() => setRolesSaved(false), 2500);
     router.refresh();
@@ -662,7 +677,7 @@ export function UserDetailSidebar({
       </SidebarCard>
 
       {/* ── Access ───────────────────────────────────────────────────────── */}
-      <SidebarCard icon={UserCog} title="Access">
+      {canAssign && <SidebarCard icon={UserCog} title="Access">
         {allRoles.length === 0 ? (
           <p className="text-[12px] text-muted-foreground text-center py-2">No access roles available.</p>
         ) : (
@@ -745,7 +760,8 @@ export function UserDetailSidebar({
             </DragOverlay>
           </DndContext>
         )}
-      </SidebarCard>
+        {rolesError && <p role="alert" className="mt-2 text-[11px] text-destructive">{rolesError}</p>}
+      </SidebarCard>}
 
       {/* ── View as this user (super-admin) ──────────────────────────────── */}
       {canViewAs && (

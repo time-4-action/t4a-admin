@@ -1,12 +1,17 @@
 import { getMgmtClient } from "@/lib/mgmt";
-import { listAllRoles } from "@/lib/auth0-mgmt";
+import { listAllRolesNow } from "@/lib/auth0-mgmt";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
 import { isDevRole } from "@/lib/ai-role";
 import { isSuperAdmin, isPrivilegedRoleName } from "@/lib/access";
-import { getCurrentRoles, getCurrentUserId } from "@/lib/current-user";
+import { getCurrentUserId } from "@/lib/current-user";
+import { refuse, requireSection } from "@/lib/route-guard";
 import { NextRequest, NextResponse } from "next/server";
 
+const isIdList = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string" && x !== "");
+
 export async function GET(_: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const caller = await requireSection("general", "access");
+  if (caller instanceof NextResponse) return caller;
   const { id } = await params;
   const userId = decodeURIComponent(id);
   const mgmt = getMgmtClient();
@@ -15,35 +20,47 @@ export async function GET(_: NextRequest, { params }: { params: Promise<{ id: st
   return NextResponse.json(data.filter((r: any) => !isDevRole(r.name)));
 }
 
+// Give and take roles: { assign?: [roleId], remove?: [roleId] }. Needs the Access section;
+// admin roles, and giving oneself a role, need a super admin.
 export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
-  const { assign, remove }: { assign?: string[]; remove?: string[] } = await req.json();
+  const caller = await requireSection("access");
+  if (caller instanceof NextResponse) return caller;
+  const body = (await req.json().catch(() => null)) as { assign?: unknown; remove?: unknown } | null;
+  const assign = body?.assign ?? [];
+  const remove = body?.remove ?? [];
+  if (!isIdList(assign) || !isIdList(remove)) return refuse("assign and remove must be lists of role ids", 400);
   const { id } = await params;
   const userId = decodeURIComponent(id);
   const mgmt = getMgmtClient();
 
-  // Resolve role IDs to names to filter out the dev role. Must see ALL roles —
-  // the privilege-escalation guard below relies on recognizing every admin-level
-  // role, so a truncated (first-page-only) list could let one slip through.
-  const allRoles = assign?.length || remove?.length ? await listAllRoles() : [];
+  // Resolve role IDs to names to filter out the dev role. Must see ALL roles as they are
+  // now — the guard below relies on recognizing every admin-level role, so neither a
+  // truncated nor a cached list will do, and an unknown id is refused.
+  const allRoles = assign.length || remove.length ? await listAllRolesNow() : [];
+  const known = new Set(allRoles.map((r: any) => r.id));
+  if ([...assign, ...remove].some((rid) => !known.has(rid))) return refuse("Unknown role", 400);
   const devRoleIds = new Set(allRoles.filter((r: any) => isDevRole(r.name)).map((r: any) => r.id));
 
-  const safeAssign = (assign ?? []).filter((rid) => !devRoleIds.has(rid));
-  const safeRemove = (remove ?? []).filter((rid) => !devRoleIds.has(rid));
+  const safeAssign = assign.filter((rid) => !devRoleIds.has(rid));
+  const safeRemove = remove.filter((rid) => !devRoleIds.has(rid));
 
-  // Privilege-escalation guard: only a super-admin may grant or revoke
-  // admin-level roles. Without this, an access-admin could assign "admin" to
-  // themselves via this shared endpoint.
+  // Only a super-admin may grant or revoke admin-level roles.
   const privilegedRoleIds = new Set(
     allRoles.filter((r: any) => isPrivilegedRoleName(r.name)).map((r: any) => r.id)
   );
   const touchesPrivileged = [...safeAssign, ...safeRemove].some((rid) =>
     privilegedRoleIds.has(rid)
   );
-  if (touchesPrivileged && !isSuperAdmin(await getCurrentRoles())) {
+  if (touchesPrivileged && !isSuperAdmin(caller)) {
     return NextResponse.json(
       { error: "Only an admin can assign or remove admin-level roles." },
       { status: 403 }
     );
+  }
+
+  // Nobody adds to their own rights.
+  if (safeAssign.length && !isSuperAdmin(caller) && userId === (await getCurrentUserId())) {
+    return refuse("You can't give yourself a role. Ask a super admin.");
   }
 
   // Self-lockout guard: a super-admin cannot remove the "admin" role from

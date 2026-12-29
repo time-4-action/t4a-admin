@@ -75,6 +75,11 @@ export async function listAllRoles(): Promise<any[]> {
   });
 }
 
+/** Every Auth0 role as it is right now: for a decision that a stale name would get wrong. */
+export async function listAllRolesNow(): Promise<any[]> {
+  return drain((await getMgmtClient().roles.list({ per_page: 100 })) as AsyncIterable<any>);
+}
+
 /** Every user holding the given role id, across all pages (checkpoint paging). Cached. */
 export async function listUsersInRole(roleId: string): Promise<any[]> {
   return cached(`role-members:${roleId}`, TTL_ROLE_MEMBERS, async () => {

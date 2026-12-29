@@ -6,7 +6,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 // Lives under /api/warranty/* so it is gated to the "warranty" section
-// (lib/access.ts ROUTE_RULES). A warranty-admin is NOT an access-admin, so this
+// (lib/access.ts ACCESS_RULES). A warranty-admin is NOT an access-admin, so this
 // must NOT live under /api/admin/roles/* or they would be 403'd.
 export async function GET() {
   try {
