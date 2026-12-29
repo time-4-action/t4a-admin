@@ -101,7 +101,7 @@ describe("roles", () => {
   });
 
   it("admin role names are recognised whatever their case or spaces", () => {
-    for (const n of ["admin", " Admin ", "ADMIN", "Warranty-Admin", "customers-admin\u00a0", "ａdmin"]) expect(isPrivilegedRoleName(n), n).toBe(true);
+    for (const n of ["admin", " Admin ", "ADMIN", "Warranty-Admin", "customers-admin\u00a0", "ａdmin", "agent-admin", " Agent-Admin"]) expect(isPrivilegedRoleName(n), n).toBe(true);
     for (const n of ["AI User", "export", "administrator", ""]) expect(isPrivilegedRoleName(n), n).toBe(false);
   });
 

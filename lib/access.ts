@@ -72,9 +72,11 @@ const PRIVILEGED = new Set(ALL_ADMIN_ROLES.map(normalizeRoleName));
 
 // A role is "privileged" if holding it grants any admin-portal access. Only a
 // super-admin may assign, remove, create, rename, delete or change one. Matched by
-// name so a freshly-created role with one of these names is caught too.
+// name so a freshly-created role with one of these names is caught too. The tenant is
+// shared: every role ending in "-admin" is an admin role in one of the other apps.
 export function isPrivilegedRoleName(name: string): boolean {
-  return PRIVILEGED.has(normalizeRoleName(name));
+  const normalized = normalizeRoleName(name);
+  return PRIVILEGED.has(normalized) || normalized.endsWith("-admin");
 }
 
 // Which section guards a path. ONE list for the browser (lib/proxy.ts) and the agent
