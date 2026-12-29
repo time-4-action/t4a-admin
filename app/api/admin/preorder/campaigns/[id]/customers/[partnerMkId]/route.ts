@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { ensurePriceBooks } from "@/lib/preorder-pricebooks";
 import { auth0 } from "@/lib/auth";
-import { connectDB, PreorderCampaign, toCampaignAdminView, toObjectId, loadEffectiveCampaignForPartner } from "@/lib/preorder";
+import { findCampaign, toCampaignAdminView, loadEffectiveCampaignForPartner } from "@/lib/preorder";
 import { deleteCustomerRule, upsertCustomerRule } from "@/lib/preorder-markets";
 import { getCampaignCustomer } from "@/lib/preorder-customers";
 import { getMkCustomer, effectiveCountryIso, customerKind } from "@/lib/mk-customers";
@@ -12,9 +12,7 @@ export const dynamic = "force-dynamic";
 type RouteParams = { params: Promise<{ id: string; partnerMkId: string }> };
 
 async function load(id: string) {
-  if (!toObjectId(id)) return null;
-  await connectDB();
-  return PreorderCampaign.findById(id).exec();
+  return findCampaign(id);
 }
 
 // GET /api/admin/preorder/campaigns/[id]/customers/[partnerMkId] — one customer's row,

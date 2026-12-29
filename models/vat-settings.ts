@@ -5,9 +5,11 @@
 // optional fallback rate for countries without one. Read by the preorder pricing
 // resolver (lib/pricing.ts resolveVatRate) — a campaign can override single
 // countries (PreorderCampaign.vatOverrides). Never hardcode a rate elsewhere.
-import mongoose, { Schema, Document, Model } from "mongoose";
+import { list, number, record, text } from "@/lib/schema";
+import { defineTable } from "@/lib/table";
 
-export interface IVatSettings extends Document {
+export interface IVatSettings {
+  _id: string;
   key: "vat";
   rates: { iso: string; rate: number }[];
   fallbackRate: number | null;
@@ -18,38 +20,16 @@ export interface IVatSettings extends Document {
   updatedAt: Date;
 }
 
-const VatSettingsSchema = new Schema<IVatSettings>(
-  {
-    key: { type: String, required: true, unique: true, default: "vat" },
-    rates: {
-      type: [
-        new Schema(
-          {
-            iso: { type: String, required: true },
-            rate: { type: Number, required: true, min: 0, max: 100 },
-          },
-          { _id: false },
-        ),
-      ],
-      default: [],
-    },
-    fallbackRate: { type: Number, default: null, min: 0, max: 100 },
-    taxCodes: {
-      type: [
-        new Schema(
-          {
-            rate: { type: Number, required: true, min: 0, max: 100 },
-            code: { type: String, required: true },
-          },
-          { _id: false },
-        ),
-      ],
-      default: [],
-    },
-    updatedBy: { type: String, default: null },
-  },
-  { timestamps: true, minimize: false },
-);
+const rate = number({ required: true, min: 0, max: 100 });
 
-export const VatSettings: Model<IVatSettings> =
-  mongoose.models.VatSettings ?? mongoose.model<IVatSettings>("VatSettings", VatSettingsSchema);
+export const vatSettings = defineTable<IVatSettings>(
+  "vat_settings",
+  {
+    key: text({ required: true, default: "vat" }),
+    rates: list(record({ iso: text({ required: true }), rate })),
+    fallbackRate: number({ default: null, min: 0, max: 100 }),
+    taxCodes: list(record({ rate, code: text({ required: true }) })),
+    updatedBy: text({ default: null }),
+  },
+  { rates: "jsonb", taxCodes: "jsonb" },
+);

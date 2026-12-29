@@ -14,7 +14,7 @@ vi.mock("@/lib/dev-users", () => ({ getDevUserIds: async () => new Set(["auth0|d
 vi.mock("@/lib/mgmt", () => ({ getMgmtClient: () => ({ users: { delete: async (id: string) => void h.deleted.push(id) } }) }));
 
 import { NextRequest } from "next/server";
-import { startMongo, stopMongo, clearMongo } from "./helpers/mongo";
+import { startDb, stopDb, clearDb } from "./helpers/db";
 import { seedConversation, seedLimit, seedUsage } from "./helpers/seed";
 import * as stats from "@/app/api/admin/stats/route";
 import * as usage from "@/app/api/admin/usage/route";
@@ -28,10 +28,10 @@ const putLimit = (id: string, body: unknown) =>
   limit.PUT(new NextRequest("http://admin.test/x", { method: "PUT", body: JSON.stringify(body) }), ctx(encodeURIComponent(id)));
 const limitOf = async (id: string) => (await (await users.GET()).json()).find((u: { id: string }) => u.id === id).limit;
 
-beforeAll(startMongo);
-afterAll(stopMongo);
+beforeAll(startDb);
+afterAll(stopDb);
 beforeEach(async () => {
-  await clearMongo();
+  await clearDb();
   h.deleted.length = 0;
 });
 
@@ -100,7 +100,7 @@ describe("AI usage routes", () => {
     const first = await limitOf("auth0|1");
     expect(first).toMatchObject({ limitUsd: 10, period: "weekly", currentSpendUsd: 0 });
     expect(first.periodStart).toEqual(expect.any(String));
-    await clearMongo();
+    await clearDb();
     await seedLimit({ userId: "auth0|1", limitUsd: 1, period: "daily", currentSpendUsd: 7.5, periodStart: new Date("2026-12-20") });
     await putLimit("auth0|1", { limitUsd: 12.5, period: "total" });
     expect(await limitOf("auth0|1")).toMatchObject({ limitUsd: 12.5, period: "total", currentSpendUsd: 7.5, periodStart: "2026-12-20T00:00:00.000Z" });
@@ -119,7 +119,7 @@ describe("AI usage routes", () => {
         id, title: "New", model: "m-a", totalCostUsd: 0.5, createdAt: "2026-12-02T10:00:00.000Z", updatedAt: "2026-12-02T11:00:00.000Z", messageCount: 2,
         messages: [
           { role: "user", content: "hi", createdAt: "2026-12-02T10:00:00.000Z" },
-          { role: "assistant", content: '[{"type":"text","text":"hello"}]', createdAt: null },
+          { role: "assistant", content: '[{"text":"hello","type":"text"}]', createdAt: null },
         ],
       },
       expect.objectContaining({ title: "Old", model: "", totalCostUsd: 0, messageCount: 0, messages: [] }),

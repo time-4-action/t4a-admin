@@ -1,7 +1,7 @@
 import { agentError, agentJson, agentWriteRoute } from "@/lib/agent-api";
 import { getAgentCampaign } from "@/lib/agent-preorders";
 import { applyCampaignStatus, CAMPAIGN_STATUSES } from "@/lib/preorder-admin";
-import { connectDB, PreorderCampaign, toObjectId } from "@/lib/preorder";
+import { editCampaign, findCampaign } from "@/lib/preorder";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -28,12 +28,9 @@ export const POST = agentWriteRoute<Ctx>(async (w, { params }) => {
   }
   if (details.length) return agentError("invalid request", 400, details);
 
-  if (!toObjectId(id)) return agentError("campaign not found", 404);
-  await connectDB();
-  const doc = await PreorderCampaign.findById(id).exec();
+  const doc = await findCampaign(id);
   if (!doc) return agentError("campaign not found", 404);
-  applyCampaignStatus(doc, hasDeadline ? { status, deadline: deadline as string | null } : { status });
-  await doc.save();
+  await editCampaign(doc, (d) => applyCampaignStatus(d, hasDeadline ? { status, deadline: deadline as string | null } : { status }));
 
   const data = await getAgentCampaign(id);
   return data ? agentJson({ campaign: data.campaign }) : agentError("campaign not found", 404);

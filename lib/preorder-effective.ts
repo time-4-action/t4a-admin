@@ -2,7 +2,7 @@
 //
 // The effective-campaign resolver: ONE master campaign + a partner ⇒ exactly what that
 // partner is allowed to see and order. Pure and framework-agnostic (no server-only,
-// no Mongo) so it is unit-testable and can never be bypassed by a route "doing its own
+// no database) so it is unit-testable and can never be bypassed by a route "doing its own
 // thing" — every consumer (portal, admin preview, submission, customer tables) goes
 // through resolveEffectiveCampaign().
 //

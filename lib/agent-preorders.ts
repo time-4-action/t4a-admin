@@ -5,24 +5,24 @@ import "server-only";
 // Read models of the Preorder module for the agent API (/api/agent/preorders/*).
 // Built on the same mappers as the admin UI (lib/preorder.ts: marketView,
 // customerRuleView, toSubmissionView, snapshotView, totalsView) so the numbers
-// match what an admin sees. Mongo only — never calls Metakocka. Never exposes the
+// match what an admin sees. Database only — never calls Metakocka. Never exposes the
 // campaign `shareToken` (every view below is built field by field).
 
-import { Types } from "mongoose";
+import { containsPattern, getSql } from "@/lib/db";
+import { cleanText } from "@/lib/schema";
 import {
-  connectDB,
-  PreorderCampaign,
-  PreorderSubmission,
+  findCampaign,
+  findSubmission,
   customerRuleView,
   iso,
   marketView,
   toCampaignView,
-  toObjectId,
+  toId,
   toSubmissionView,
   totalsView,
 } from "@/lib/preorder";
-import type { IPreorderCampaign } from "@/models/preorder-campaign";
-import type { IPreorderSubmission } from "@/models/preorder-submission";
+import { campaigns, type IPreorderCampaign } from "@/models/preorder-campaign";
+import { submissions, type IPreorderSubmission } from "@/models/preorder-submission";
 import { isOrderCustomerVisible, submissionStage, type MkOrderState, type SubmissionStatus } from "@/types/preorder";
 import type { Paging } from "@/lib/agent-api";
 
@@ -65,23 +65,18 @@ export type AgentCampaign = {
   updatedAt: string | null;
 };
 
-type SubFacts = Pick<IPreorderSubmission, "campaignId" | "status" | "mkOrder" | "mkSalesOrder" | "resultPublishedToCustomer" | "totals">;
-
 function emptyCounts(): AgentCampaignCounts {
   return { draft: 0, submitted: 0, confirmed: 0, closed: 0, mkCreated: 0, mkFailed: 0, published: 0 };
 }
 
-async function campaignStats(ids: Types.ObjectId[]): Promise<Map<string, { counts: AgentCampaignCounts; totalNet: number; n: number }>> {
+async function campaignStats(ids: string[]): Promise<Map<string, { counts: AgentCampaignCounts; totalNet: number; n: number }>> {
   const out = new Map<string, { counts: AgentCampaignCounts; totalNet: number; n: number }>();
   if (ids.length === 0) return out;
-  const subs = await PreorderSubmission.find(
-    { campaignId: { $in: ids } },
-    { campaignId: 1, status: 1, "mkOrder.state": 1, "mkSalesOrder.mkId": 1, resultPublishedToCustomer: 1, totals: 1 },
-  )
-    .lean<SubFacts[]>()
-    .exec();
+  const rows = await getSql()`
+    SELECT id, campaign_id, status, mk_order, mk_sales_order, result_published_to_customer, totals FROM preorder_submissions WHERE campaign_id = ANY(${ids})`;
+  const subs = rows.map(submissions.fromRow);
   for (const s of subs) {
-    const key = String(s.campaignId);
+    const key = s.campaignId;
     const e = out.get(key) ?? { counts: emptyCounts(), totalNet: 0, n: 0 };
     e.n += 1;
     if (s.status in e.counts) e.counts[s.status as SubmissionStatus] += 1;
@@ -110,7 +105,7 @@ function countRows(doc: IPreorderCampaign): number {
 
 function toAgentCampaign(doc: IPreorderCampaign, stats?: { counts: AgentCampaignCounts; totalNet: number; n: number }): AgentCampaign {
   return {
-    id: String(doc._id),
+    id: doc._id,
     title: doc.title,
     season: doc.season ?? null,
     status: doc.status,
@@ -131,26 +126,22 @@ function toAgentCampaign(doc: IPreorderCampaign, stats?: { counts: AgentCampaign
 }
 
 export async function listAgentCampaigns(query: { status?: string | null }, paging: Paging) {
-  await connectDB();
-  const filter: Record<string, unknown> = {};
-  if (query.status && (CAMPAIGN_STATUSES as readonly string[]).includes(query.status)) filter.status = query.status;
-  const [docs, total] = await Promise.all([
-    PreorderCampaign.find(filter).sort({ updatedAt: -1 }).skip(paging.skip).limit(paging.limit).exec() as Promise<IPreorderCampaign[]>,
-    PreorderCampaign.countDocuments(filter).exec(),
+  const sql = getSql();
+  const filter = query.status && (CAMPAIGN_STATUSES as readonly string[]).includes(query.status) ? sql`status = ${query.status}` : sql`true`;
+  const [docs, [{ total }]] = await Promise.all([
+    sql`SELECT * FROM preorder_campaigns WHERE ${filter} ORDER BY updated_at DESC, id DESC LIMIT ${paging.limit} OFFSET ${paging.skip}`.then((r) => r.map(campaigns.fromRow)),
+    sql<{ total: number }[]>`SELECT count(*)::int AS total FROM preorder_campaigns WHERE ${filter}`,
   ]);
-  const stats = await campaignStats(docs.map((d) => d._id as Types.ObjectId));
-  return { total, items: docs.map((d) => toAgentCampaign(d, stats.get(String(d._id)))) };
+  const stats = await campaignStats(docs.map((d) => d._id));
+  return { total, items: docs.map((d) => toAgentCampaign(d, stats.get(d._id))) };
 }
 
 export async function getAgentCampaign(id: string) {
-  const oid = toObjectId(id);
-  if (!oid) return null;
-  await connectDB();
-  const doc = (await PreorderCampaign.findById(oid).exec()) as IPreorderCampaign | null;
+  const doc = await findCampaign(id);
   if (!doc) return null;
-  const stats = await campaignStats([oid]);
+  const stats = await campaignStats([doc._id]);
   return {
-    campaign: toAgentCampaign(doc, stats.get(String(oid))),
+    campaign: toAgentCampaign(doc, stats.get(doc._id)),
     tabs: (doc.tabs ?? []).map((t) => ({
       id: t.id,
       name: t.name,
@@ -189,36 +180,37 @@ export type AgentSubmissionQuery = {
   mkState?: string | null;
 };
 
-function submissionFilter(query: AgentSubmissionQuery): Record<string, unknown> | null {
-  const filter: Record<string, unknown> = {};
-  const and: Record<string, unknown>[] = [];
+function submissionFilter(query: AgentSubmissionQuery) {
+  const sql = getSql();
+  const where = [sql`true`];
   if (query.campaignId) {
-    const oid = toObjectId(query.campaignId);
-    if (!oid) return null; // an invalid id matches nothing
-    filter.campaignId = oid;
+    const id = toId(query.campaignId);
+    if (!id) return null; // an invalid id matches nothing
+    where.push(sql`campaign_id = ${id}`);
   }
-  if (query.partnerMkId) filter.partnerMkId = query.partnerMkId;
-  if (query.status && SUBMISSION_STATUSES.includes(query.status as SubmissionStatus)) filter.status = query.status;
-  const q = query.q?.trim();
+  if (query.partnerMkId) where.push(sql`partner_mk_id = ${query.partnerMkId}`);
+  if (query.status && SUBMISSION_STATUSES.includes(query.status as SubmissionStatus)) where.push(sql`status = ${query.status}`);
+  const q = cleanText(query.q ?? "").trim();
   if (q) {
-    const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
-    and.push({ $or: [{ partnerName: re }, { partnerEmail: re }] });
+    const like = containsPattern(q);
+    where.push(sql`(partner_name ILIKE ${like} COLLATE "pg_unicode_fast" OR partner_email ILIKE ${like} COLLATE "pg_unicode_fast")`);
   }
+  const noState = sql`mk_order->>'state' IS NULL`;
+  const orderId = sql`nullif(mk_sales_order->>'mkId', '')`;
   switch (query.mkState) {
     case "pending":
     case "created":
     case "failed":
-      filter["mkOrder.state"] = query.mkState as MkOrderState;
+      where.push(sql`mk_order->>'state' = ${query.mkState satisfies MkOrderState}`);
       break;
     case "legacy":
-      and.push({ "mkSalesOrder.mkId": { $nin: [null, ""] } }, { $or: [{ mkOrder: null }, { "mkOrder.state": null }] });
+      where.push(sql`${orderId} IS NOT NULL AND ${noState}`);
       break;
     case "none":
-      and.push({ $or: [{ mkOrder: null }, { "mkOrder.state": null }] }, { $or: [{ mkSalesOrder: null }, { "mkSalesOrder.mkId": { $in: [null, ""] } }] });
+      where.push(sql`${orderId} IS NULL AND ${noState}`);
       break;
   }
-  if (and.length) filter.$and = and;
-  return filter;
+  return where.reduce((a, b) => sql`${a} AND ${b}`);
 }
 
 function toAgentSubmission(doc: IPreorderSubmission, campaign: { title: string; currency: string } | null) {
@@ -249,38 +241,28 @@ function toAgentSubmission(doc: IPreorderSubmission, campaign: { title: string; 
 }
 
 async function campaignLookup(ids: string[]): Promise<Map<string, { title: string; currency: string }>> {
-  const oids = Array.from(new Set(ids)).map(toObjectId).filter(Boolean) as Types.ObjectId[];
-  if (oids.length === 0) return new Map();
-  const docs = await PreorderCampaign.find({ _id: { $in: oids } }, { title: 1, currency: 1 })
-    .lean<{ _id: Types.ObjectId; title: string; currency: string }[]>()
-    .exec();
-  return new Map(docs.map((d) => [String(d._id), { title: d.title, currency: d.currency }]));
+  if (ids.length === 0) return new Map();
+  const docs = await getSql()<{ id: string; title: string; currency: string }[]>`SELECT id, title, currency FROM preorder_campaigns WHERE id = ANY(${ids})`;
+  return new Map(docs.map((d) => [d.id, { title: d.title, currency: d.currency }]));
 }
 
 export async function listAgentSubmissions(query: AgentSubmissionQuery, paging: Paging) {
-  await connectDB();
   const filter = submissionFilter(query);
   if (!filter) return { total: 0, items: [] };
-  const [docs, total] = await Promise.all([
-    // The heavy snapshot parts (lines, tabs) are not needed for the list.
-    PreorderSubmission.find(filter, { "snapshot.lines": 0, "snapshot.tabs": 0 })
-      .sort({ submittedAt: -1, updatedAt: -1, _id: -1 })
-      .skip(paging.skip)
-      .limit(paging.limit)
-      .exec() as Promise<IPreorderSubmission[]>,
-    PreorderSubmission.countDocuments(filter).exec(),
+  const sql = getSql();
+  const [docs, [{ total }]] = await Promise.all([
+    sql`SELECT * FROM preorder_submissions WHERE ${filter}
+        ORDER BY submitted_at DESC NULLS LAST, updated_at DESC, id DESC LIMIT ${paging.limit} OFFSET ${paging.skip}`.then((r) => r.map(submissions.fromRow)),
+    sql<{ total: number }[]>`SELECT count(*)::int AS total FROM preorder_submissions WHERE ${filter}`,
   ]);
-  const campaigns = await campaignLookup(docs.map((d) => String(d.campaignId)));
-  return { total, items: docs.map((d) => toAgentSubmission(d, campaigns.get(String(d.campaignId)) ?? null)) };
+  const campaigns = await campaignLookup(docs.map((d) => d.campaignId));
+  return { total, items: docs.map((d) => toAgentSubmission(d, campaigns.get(d.campaignId) ?? null)) };
 }
 
 export async function getAgentSubmission(id: string) {
-  const oid = toObjectId(id);
-  if (!oid) return null;
-  await connectDB();
-  const doc = (await PreorderSubmission.findById(oid).exec()) as IPreorderSubmission | null;
+  const doc = await findSubmission(id);
   if (!doc) return null;
-  const campaignDoc = (await PreorderCampaign.findById(doc.campaignId).exec()) as IPreorderCampaign | null;
+  const campaignDoc = await findCampaign(doc.campaignId);
   const v = toSubmissionView(doc);
   const base = toAgentSubmission(doc, campaignDoc ? { title: campaignDoc.title, currency: campaignDoc.currency } : null);
 

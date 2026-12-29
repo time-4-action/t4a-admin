@@ -1,9 +1,9 @@
 // The agent API's WRITE routes (POST /api/agent/*): write-token auth, the actor,
 // and that each route drives the same lib function as the admin UI against seeded
-// Mongo (mongodb-memory-server), with Metakocka faked through the MkFake port and
+// Postgres, with Metakocka faked through the MkFake port and
 // mk-automation through a stubbed fetch.
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { Types } from "mongoose";
+import { newId } from "@/lib/db";
 
 const h = vi.hoisted(() => ({
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -27,16 +27,16 @@ vi.mock("@/lib/metakocka", async (importOriginal) => {
   };
 });
 
-import { startMongo, stopMongo, clearMongo } from "./helpers/mongo";
+import { startDb, stopDb, clearDb, count, create, get, patchRow } from "./helpers/db";
 import { MkFake } from "./helpers/mk-fake";
 import { baseCampaign, vatConfig } from "./helpers/fixtures";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
 import { saveOrSubmitPreorder } from "@/lib/preorder-submit";
-import { PreorderCampaign, type IPreorderCampaign } from "@/models/preorder-campaign";
-import { PreorderSubmission } from "@/models/preorder-submission";
-import { PreorderAccess } from "@/models/preorder-access";
-import { MkCustomer } from "@/models/mk-customer";
-import { PortalAgent } from "@/models/portal-agent";
+import { campaigns, type IPreorderCampaign } from "@/models/preorder-campaign";
+import { submissions } from "@/models/preorder-submission";
+import { accessGrants } from "@/models/preorder-access";
+import { mkCustomers } from "@/models/mk-customer";
+import { portalAgents } from "@/models/portal-agent";
 
 import * as campaignStatusRoute from "@/app/api/agent/preorders/campaigns/[id]/status/route";
 import * as submissionActionRoute from "@/app/api/agent/preorders/submissions/[id]/action/route";
@@ -73,7 +73,7 @@ const partner = { mkId: "p1", name: "Surf Shop X", email: "shop@example.com", mk
 
 async function makeCampaign(): Promise<IPreorderCampaign> {
   const c = baseCampaign();
-  return PreorderCampaign.create({
+  return create(campaigns, {
     title: c.title, season: c.season, currency: c.currency, status: "open", partnerPricelist: c.partnerPricelist, rrpPricelist: c.rrpPricelist,
     tabs: c.tabs, markets: [], customerRules: [], priceBooks: [], vatOverrides: [], shareToken: "SECRET-share",
   });
@@ -88,29 +88,29 @@ async function submitted(campaign: IPreorderCampaign, register: boolean) {
   });
   expect(r.ok).toBe(true);
   mk.mode = "ok";
-  const doc = await PreorderSubmission.findOne({ campaignId: campaign._id, partnerMkId: "p1" }).exec();
+  const doc = await get(submissions, { campaignId: campaign._id, partnerMkId: "p1" });
   return doc!;
 }
 
 // A directory record (models/mk-customer.ts requires the sync stamps).
 const dir = (partnerMkId: string, name: string, extra: Record<string, unknown> = {}) =>
-  MkCustomer.create({ partnerMkId, name, lastSeenInMk: new Date(), mkSyncedAt: new Date(), ...extra });
+  create(mkCustomers, { partnerMkId, name, lastSeenInMk: new Date(), mkSyncedAt: new Date(), ...extra });
 
 const infoSpy = vi.spyOn(console, "info").mockImplementation(() => undefined);
 
 beforeAll(async () => {
   process.env.AGENT_WRITE_TOKEN = WRITE;
   process.env.AGENT_READ_TOKEN = READ;
-  await startMongo();
+  await startDb();
 });
 afterAll(async () => {
   delete process.env.AGENT_WRITE_TOKEN;
   delete process.env.AGENT_READ_TOKEN;
   vi.unstubAllGlobals();
-  await stopMongo();
+  await stopDb();
 });
 beforeEach(async () => {
-  await clearMongo();
+  await clearDb();
   invalidateAuth0Cache();
   h.fake = new MkFake();
   h.callMetakocka.mockReset();
@@ -154,7 +154,7 @@ describe("write auth + actor (every POST route)", () => {
         expect(r.body.error, name).toEqual(expect.any(String));
       }
     }
-    expect((await PreorderCampaign.findById(campaign._id).lean())!.status).toBe("open");
+    expect((await get(campaigns, campaign._id)).status).toBe("open");
     expect(infoSpy).not.toHaveBeenCalled();
   });
 
@@ -180,7 +180,7 @@ describe("actor without an email", () => {
     }
     const p = await post(submissionActionRoute, { actor: { sub: "auth0|staff-2", name: "Ana Kos" }, action: "publish-result" }, { id: String(sub._id) });
     expect(p.status).toBe(200);
-    expect((await PreorderSubmission.findById(sub._id).lean())!.resultPublishedBy).toBe("Ana Kos (T4A agent)");
+    expect((await get(submissions, sub._id)).resultPublishedBy).toBe("Ana Kos (T4A agent)");
     expect(infoSpy).toHaveBeenCalledWith(expect.stringContaining("actor=auth0|staff-2"));
   });
 });
@@ -192,15 +192,15 @@ describe("POST /api/agent/preorders/campaigns/:id/status", () => {
     expect(r.status).toBe(200);
     expect(r.body.campaign).toMatchObject({ id: String(campaign._id), status: "closed", deadline: "2027-02-15T00:00:00.000Z" });
     expect(r.text).not.toContain("SECRET-share");
-    const doc = await PreorderCampaign.findById(campaign._id).lean();
+    const doc = await get(campaigns, campaign._id);
     expect(doc!.status).toBe("closed");
     expect(infoSpy).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`\\[agent-write\\] POST .* target=${campaign._id} actor=auth0\\|staff-1 status=200`)));
 
     // deadline omitted = unchanged; null clears it
     await post(campaignStatusRoute, { actor: ACTOR, status: "open" }, { id: String(campaign._id) });
-    expect((await PreorderCampaign.findById(campaign._id).lean())!.deadline?.toISOString()).toBe("2027-02-15T00:00:00.000Z");
+    expect((await get(campaigns, campaign._id)).deadline?.toISOString()).toBe("2027-02-15T00:00:00.000Z");
     await post(campaignStatusRoute, { actor: ACTOR, status: "open", deadline: null }, { id: String(campaign._id) });
-    expect((await PreorderCampaign.findById(campaign._id).lean())!.deadline).toBeNull();
+    expect((await get(campaigns, campaign._id)).deadline).toBeNull();
   });
 
   it("400 on a bad status / deadline, 404 on an unknown campaign", async () => {
@@ -209,7 +209,7 @@ describe("POST /api/agent/preorders/campaigns/:id/status", () => {
     const bad = await post(campaignStatusRoute, { actor: ACTOR, status: "open", deadline: "soon" }, { id: String(campaign._id) });
     expect(bad.status).toBe(400);
     expect(bad.body.details).toEqual([expect.stringContaining("deadline")]);
-    expect((await post(campaignStatusRoute, { actor: ACTOR, status: "open" }, { id: String(new Types.ObjectId()) })).status).toBe(404);
+    expect((await post(campaignStatusRoute, { actor: ACTOR, status: "open" }, { id: newId() })).status).toBe(404);
     expect((await post(campaignStatusRoute, { actor: ACTOR, status: "open" }, { id: "nope" })).status).toBe(404);
   });
 });
@@ -221,16 +221,16 @@ describe("POST /api/agent/preorders/submissions/:id/action", () => {
     expect(sub.mkOrder?.state).toBe("failed");
     const r = await post(submissionActionRoute, { actor: ACTOR, action: "create-mk-order" }, { id: String(sub._id) });
     expect(r.status).toBe(200);
-    const get = await submissionRoute.GET(new Request("http://admin.test/x", { headers: { authorization: `Bearer ${READ}` } }), {
+    const read = await submissionRoute.GET(new Request("http://admin.test/x", { headers: { authorization: `Bearer ${READ}` } }), {
       params: Promise.resolve({ id: String(sub._id) }),
     });
     // Same shape as the GET (mkOrderLastSeen / updatedAt are refreshed in the
     // background after the live MK read, so compare the stable parts).
-    const g = await get.json();
+    const g = await read.json();
     expect(Object.keys(r.body).sort()).toEqual(Object.keys(g).sort());
     expect({ ...r.body, mkOrderLastSeen: null, updatedAt: null }).toMatchObject({ id: g.id, status: g.status, mkOrder: g.mkOrder, mkSalesOrder: g.mkSalesOrder, lines: g.lines });
     expect(r.body.mkOrder.state).toBe("created");
-    const doc = await PreorderSubmission.findById(sub._id).lean();
+    const doc = await get(submissions, sub._id);
     expect(doc!.mkSalesOrder?.createdBy).toBe(LABEL);
     // A second call does not create a second order.
     const again = await post(submissionActionRoute, { actor: ACTOR, action: "create-mk-order" }, { id: String(sub._id) });
@@ -253,11 +253,11 @@ describe("POST /api/agent/preorders/submissions/:id/action", () => {
     const p = await post(submissionActionRoute, { actor: ACTOR, action: "publish-result" }, { id: String(sub._id) });
     expect(p.status).toBe(200);
     expect(p.body.published).toBe(true);
-    let doc = await PreorderSubmission.findById(sub._id).lean();
+    let doc = await get(submissions, sub._id);
     expect(doc!.resultPublishedBy).toBe(LABEL);
     const u = await post(submissionActionRoute, { actor: ACTOR, action: "unpublish-result" }, { id: String(sub._id) });
     expect(u.status).toBe(200);
-    doc = await PreorderSubmission.findById(sub._id).lean();
+    doc = await get(submissions, sub._id);
     expect(doc!.resultPublishedToCustomer).toBe(false);
   });
 
@@ -271,12 +271,12 @@ describe("POST /api/agent/preorders/submissions/:id/action", () => {
   it("unlock detaches the MK order (not deleted in MK), records actor + note, clears the request", async () => {
     const campaign = await makeCampaign();
     const sub = await submitted(campaign, true);
-    await PreorderSubmission.updateOne({ _id: sub._id }, { $set: { unlockRequestNote: "wrong sizes", unlockRequestedAt: new Date() } });
+    await patchRow(submissions, sub._id, () => ({ unlockRequestNote: "wrong sizes", unlockRequestedAt: new Date() }));
     const mkId = sub.mkSalesOrder!.mkId;
     const r = await post(submissionActionRoute, { actor: ACTOR, action: "unlock", note: "customer asked by phone" }, { id: String(sub._id) });
     expect(r.status).toBe(200);
     expect(r.body.status).toBe("draft");
-    const doc = await PreorderSubmission.findById(sub._id).lean();
+    const doc = await get(submissions, sub._id);
     expect(doc!.status).toBe("draft");
     expect(doc!.mkSalesOrder).toBeNull();
     expect(doc!.unlockRequestedAt).toBeNull();
@@ -290,10 +290,10 @@ describe("POST /api/agent/preorders/submissions/:id/action", () => {
     const campaign = await makeCampaign();
     const sub = await submitted(campaign, true);
     expect((await post(submissionActionRoute, { actor: ACTOR, action: "dismiss-unlock-request" }, { id: String(sub._id) })).status).toBe(409);
-    await PreorderSubmission.updateOne({ _id: sub._id }, { $set: { unlockRequestNote: "pls", unlockRequestedAt: new Date() } });
+    await patchRow(submissions, sub._id, () => ({ unlockRequestNote: "pls", unlockRequestedAt: new Date() }));
     const r = await post(submissionActionRoute, { actor: ACTOR, action: "dismiss-unlock-request" }, { id: String(sub._id) });
     expect(r.status).toBe(200);
-    const doc = await PreorderSubmission.findById(sub._id).lean();
+    const doc = await get(submissions, sub._id);
     expect(doc!.unlockRequestedAt).toBeNull();
     expect(doc!.status).toBe("submitted");
   });
@@ -306,8 +306,8 @@ describe("POST /api/agent/preorders/submissions/:id/action", () => {
     }
     expect((await post(submissionActionRoute, { actor: ACTOR, action: "publish-result", note: "x" }, { id: String(sub._id) })).status).toBe(400);
     expect((await post(submissionActionRoute, { actor: ACTOR, action: "unlock", reprice: true }, { id: String(sub._id) })).status).toBe(400);
-    expect((await post(submissionActionRoute, { actor: ACTOR, action: "unlock" }, { id: String(new Types.ObjectId()) })).status).toBe(404);
-    expect(await PreorderSubmission.countDocuments()).toBe(1);
+    expect((await post(submissionActionRoute, { actor: ACTOR, action: "unlock" }, { id: newId() })).status).toBe(404);
+    expect(await count(submissions)).toBe(1);
   });
 });
 
@@ -319,12 +319,12 @@ describe("POST /api/agent/preorders/access", () => {
     expect(g.status).toBe(200);
     expect(g.body).toEqual({ campaignId: String(campaign._id), partnerMkId: "p9", access: true });
     await post(accessRoute, { actor: ACTOR, campaignId: String(campaign._id), partnerMkId: "p9", grant: true });
-    expect(await PreorderAccess.countDocuments({ partnerMkId: "p9" })).toBe(1);
-    expect((await PreorderAccess.findOne({ partnerMkId: "p9" }).lean())!.partnerName).toBe("Nine Surf");
+    expect(await count(accessGrants, { partnerMkId: "p9" })).toBe(1);
+    expect((await get(accessGrants, { partnerMkId: "p9" })).partnerName).toBe("Nine Surf");
 
     const rv = await post(accessRoute, { actor: ACTOR, campaignId: String(campaign._id), partnerMkId: "p9", grant: false });
     expect(rv.body.access).toBe(false);
-    expect(await PreorderAccess.countDocuments({ partnerMkId: "p9" })).toBe(0);
+    expect(await count(accessGrants, { partnerMkId: "p9" })).toBe(0);
 
     await submitted(campaign, true); // p1 has a preorder
     expect((await post(accessRoute, { actor: ACTOR, campaignId: String(campaign._id), partnerMkId: "p1", grant: false })).status).toBe(409);
@@ -332,7 +332,7 @@ describe("POST /api/agent/preorders/access", () => {
 
   it("400 on a bad body, 404 on an unknown campaign", async () => {
     expect((await post(accessRoute, { actor: ACTOR, campaignId: "x", partnerMkId: "p1" })).status).toBe(400);
-    expect((await post(accessRoute, { actor: ACTOR, campaignId: String(new Types.ObjectId()), partnerMkId: "p1", grant: true })).status).toBe(404);
+    expect((await post(accessRoute, { actor: ACTOR, campaignId: newId(), partnerMkId: "p1", grant: true })).status).toBe(404);
   });
 });
 
@@ -375,7 +375,7 @@ describe("POST /api/agent/customers/sync", () => {
     expect(r.status).toBe(202);
     expect(r.body.started).toBe(true);
     expect((await post(customerSyncRoute, { actor: ACTOR })).status).toBe(409);
-    // let the background pull finish before Mongo is cleared
+    // let the background pull finish before the database is cleared
     for (let i = 0; i < 100 && global._mkCustomerSync?.running; i++) await new Promise((res) => setTimeout(res, 20));
     expect(h.callMetakocka).toHaveBeenCalledWith("get_partner", { partner_name: "" }, expect.anything());
   });
@@ -386,9 +386,9 @@ describe("POST /api/agent/customers/:partnerMkId", () => {
     await dir("p7", "Seven");
     const r = await post(customerRoute, { actor: ACTOR, countryIso: "hr" }, { partnerMkId: "p7" });
     expect(r.status).toBe(200);
-    expect((await MkCustomer.findOne({ partnerMkId: "p7" }).lean())!.countryIsoManual).toBe("HR");
+    expect((await get(mkCustomers, { partnerMkId: "p7" })).countryIsoManual).toBe("HR");
     await post(customerRoute, { actor: ACTOR, countryIso: null }, { partnerMkId: "p7" });
-    expect((await MkCustomer.findOne({ partnerMkId: "p7" }).lean())!.countryIsoManual ?? null).toBeNull();
+    expect((await get(mkCustomers, { partnerMkId: "p7" })).countryIsoManual ?? null).toBeNull();
   });
 
   it("400 on a bad / missing country, 404 when not in the directory", async () => {
@@ -403,7 +403,7 @@ describe("POST /api/agent/portal-agents/:partnerMkId/clients", () => {
   it("adds and removes clients, keeps the rest, records the actor", async () => {
     await dir("c2", "Client Two");
     await dir("c3", "Client Three");
-    await PortalAgent.create({ partnerMkId: "a1", partnerName: "Agent One", clients: [{ partnerMkId: "c1", partnerName: "Client One", addedBy: "boss@t4a.test", addedAt: new Date() }] });
+    await create(portalAgents, { partnerMkId: "a1", partnerName: "Agent One", clients: [{ partnerMkId: "c1", partnerName: "Client One", addedBy: "boss@t4a.test", addedAt: new Date() }] });
     const r = await post(agentClientsRoute, { actor: ACTOR, add: ["c2", "c3"], note: "new region" }, { partnerMkId: "a1" });
     expect(r.status).toBe(200);
     expect(r.body.agent.clients.map((c: { partnerMkId: string }) => c.partnerMkId)).toEqual(["c1", "c2", "c3"]);
@@ -419,7 +419,7 @@ describe("POST /api/agent/portal-agents/:partnerMkId/clients", () => {
   });
 
   it("400 for unknown customers / empty change, 404 for a non-agent", async () => {
-    await PortalAgent.create({ partnerMkId: "a1", partnerName: "Agent One", clients: [] });
+    await create(portalAgents, { partnerMkId: "a1", partnerName: "Agent One", clients: [] });
     const u = await post(agentClientsRoute, { actor: ACTOR, add: ["ghost"] }, { partnerMkId: "a1" });
     expect(u.status).toBe(400);
     expect(u.body.details).toEqual({ unknown: ["ghost"] });

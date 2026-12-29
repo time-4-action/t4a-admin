@@ -2,6 +2,7 @@
 // every user with builder access (enforced by the middleware section gate) can
 // see and edit all of them; the routes only stamp WHO did what.
 import { auth0 } from "@/lib/auth";
+import { newId } from "@/lib/db";
 import type { IBuilderPreset, IPresetActor } from "@/models/builder-preset";
 import type { PresetActor, PresetSummary, PresetDetail } from "@/types/builder";
 
@@ -36,7 +37,7 @@ function creatorOf(d: IBuilderPreset): PresetActor {
 export function summaryView(d: IBuilderPreset): PresetSummary {
   const createdBy = creatorOf(d);
   return {
-    id: String(d._id),
+    id: d._id,
     builder: d.builder,
     name: d.name,
     config: d.config,
@@ -55,7 +56,7 @@ export function detailView(d: IBuilderPreset): PresetDetail {
     ...summaryView(d),
     notes: (d.notes ?? [])
       .map((n) => ({
-        id: String(n._id),
+        id: n._id,
         author: actorView(n.author),
         text: n.text,
         createdAt: n.createdAt?.toISOString?.() ?? String(n.createdAt),
@@ -64,7 +65,7 @@ export function detailView(d: IBuilderPreset): PresetDetail {
       .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)),
     versions: (d.versions ?? [])
       .map((v) => ({
-        id: String(v._id),
+        id: v._id,
         config: v.config,
         label: v.label ?? "",
         savedBy: actorView(v.savedBy),
@@ -80,12 +81,13 @@ export function detailView(d: IBuilderPreset): PresetDetail {
 // Call before overwriting `config`.
 export function snapshotCurrent(d: IBuilderPreset, max: number) {
   d.versions.push({
+    _id: newId(),
     config: d.config,
     label: d.versionLabel ?? "",
     savedBy: d.updatedBy?.id
       ? d.updatedBy
       : { id: d.userId, name: d.userName ?? d.userEmail ?? "", email: d.userEmail ?? "" },
     savedAt: d.updatedAt ?? d.createdAt ?? new Date(),
-  } as IBuilderPreset["versions"][number]);
+  });
   if (d.versions.length > max) d.versions.splice(0, d.versions.length - max);
 }

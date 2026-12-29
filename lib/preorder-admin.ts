@@ -8,15 +8,8 @@ import "server-only";
 // Metakocka side effects (lib/preorder-mk.ts) and the state rules are identical; the
 // routes only map the results to their JSON responses.
 
-import type { Types } from "mongoose";
-import {
-  connectDB,
-  PreorderAccess,
-  PreorderCampaign,
-  PreorderSubmission,
-  toCampaignView,
-  toObjectId,
-} from "@/lib/preorder";
+import { getSql } from "@/lib/db";
+import { findCampaign, findSubmission, grantAccess, hasSubmission, toCampaignView, toId } from "@/lib/preorder";
 import {
   detachSalesOrder,
   publishResult,
@@ -30,7 +23,7 @@ import { getMkCustomer } from "@/lib/mk-customers";
 import { getPartnerById } from "@/lib/metakocka";
 import { computeConfirmedTotals, type AllocationResult, type CampaignStatus, type LineStatus, type SubmissionStatus } from "@/types/preorder";
 import type { IPreorderCampaign } from "@/models/preorder-campaign";
-import type { IPreorderSubmission } from "@/models/preorder-submission";
+import { submissions, updateSubmission, type IPreorderSubmission } from "@/models/preorder-submission";
 
 export const CAMPAIGN_STATUSES: CampaignStatus[] = ["draft", "open", "closed"];
 const LINE_STATUSES: LineStatus[] = ["pending", "confirmed", "backorder", "cancelled"];
@@ -66,11 +59,10 @@ export type SubmissionPatchResult =
 //   • dismissUnlockRequest
 //   • legacy per-line fulfilment (confirmedQty / lineStatus) for old submissions.
 export async function patchSubmission(id: string, body: SubmissionPatch, actor: SubmitActor): Promise<SubmissionPatchResult> {
-  if (!toObjectId(id)) return { ok: false, status: 404, body: { error: "not found" } };
-  await connectDB();
-  let doc = await PreorderSubmission.findById(id).exec();
+  let doc = await findSubmission(id);
   if (!doc) return { ok: false, status: 404, body: { error: "not found" } };
 
+  let status: SubmissionStatus | null = null;
   if (body.status && SUB_STATUSES.includes(body.status)) {
     if (body.status === "draft" && doc.status !== "draft") {
       const hasOrder = !!doc.mkSalesOrder?.mkId;
@@ -92,24 +84,34 @@ export async function patchSubmission(id: string, body: SubmissionPatch, actor: 
         if (!res.ok) return { ok: false, status: res.status, body: { error: "registering", message: res.error } };
       } else if (doc.mkOrder) {
         // A failed registration with no order: just clear the sync state.
-        await PreorderSubmission.updateOne({ _id: doc._id }, { $set: { mkOrder: null } }).exec();
+        await updateSubmission(doc._id, { mkOrder: null });
       }
-      const reloaded = await PreorderSubmission.findById(id).exec();
+      const reloaded = await findSubmission(id);
       if (!reloaded) return { ok: false, status: 404, body: { error: "not found" } };
       doc = reloaded;
     }
-    doc.status = body.status;
+    // Only a real change is written: "draft" sent for a draft must not reopen a preorder
+    // the customer submits at this moment.
+    if (body.status !== doc.status) status = body.status;
   }
 
-  // Unlocking (→ draft) fulfils the customer's request; dismissing clears it too.
-  if (body.dismissUnlockRequest || doc.status === "draft") {
-    doc.unlockRequestNote = null;
-    doc.unlockRequestedAt = null;
-  }
+  const patchByRow = Array.isArray(body.lines) ? new Map(body.lines.map((l) => [l.rowId, l])) : null;
+  // Legacy confirmed totals from the campaign's prices + current fulfilment.
+  const campaignDoc = patchByRow ? await findCampaign(doc.campaignId) : null;
 
-  if (Array.isArray(body.lines)) {
-    const patchByRow = new Map(body.lines.map((l) => [l.rowId, l]));
-    for (const line of doc.lines) {
+  // On the current record under its row lock: the customer, the Metakocka registration
+  // and another admin may all be writing to it.
+  await submissions.edit(doc, (d) => {
+    if (status) d.status = status;
+
+    // Unlocking (→ draft) fulfils the customer's request; dismissing clears it too.
+    if (body.dismissUnlockRequest || d.status === "draft") {
+      d.unlockRequestNote = null;
+      d.unlockRequestedAt = null;
+    }
+
+    if (!patchByRow) return;
+    for (const line of d.lines) {
       const p = patchByRow.get(line.rowId);
       if (!p) continue;
       if ("confirmedQty" in p) {
@@ -122,21 +124,16 @@ export async function patchSubmission(id: string, body: SubmissionPatch, actor: 
         line.lineStatus = p.lineStatus;
       }
     }
-    // Legacy confirmed totals from the campaign's prices + current fulfilment.
-    const campaignDoc = await PreorderCampaign.findById(doc.campaignId).exec();
     if (campaignDoc) {
-      const view = toCampaignView(campaignDoc);
       const quantities: Record<string, number> = {};
       const confirmed: Record<string, { confirmedQty: number | null; lineStatus: LineStatus }> = {};
-      for (const l of doc.lines) {
+      for (const l of d.lines) {
         quantities[l.rowId] = l.qty;
         confirmed[l.rowId] = { confirmedQty: l.confirmedQty ?? null, lineStatus: l.lineStatus ?? "pending" };
       }
-      doc.confirmedTotals = computeConfirmedTotals(view, quantities, confirmed);
+      d.confirmedTotals = computeConfirmedTotals(toCampaignView(campaignDoc), quantities, confirmed);
     }
-  }
-
-  await doc.save();
+  });
   return { ok: true, doc };
 }
 
@@ -155,9 +152,7 @@ export type RegisterOrderOutcome =
 // and has no order yet. A preorder without a pricing snapshot, or one `reprice` is
 // asked for, is re-priced from the campaign as it is now first.
 export async function registerSubmissionOrder(id: string, opts: { reprice?: boolean }, actor: SubmitActor): Promise<RegisterOrderOutcome> {
-  if (!toObjectId(id)) return { kind: "not-found" };
-  await connectDB();
-  const doc = await PreorderSubmission.findById(id).exec();
+  const doc = await findSubmission(id);
   if (!doc) return { kind: "not-found" };
   if (doc.status !== "submitted") {
     return { kind: "refused", status: 409, error: "Only a submitted preorder can be registered in Metakocka.", doc: null };
@@ -169,8 +164,8 @@ export async function registerSubmissionOrder(id: string, opts: { reprice?: bool
     const rp = await repriceSubmission(doc);
     if (!rp.ok) return { kind: "refused", status: rp.status, error: rp.message, doc };
   }
-  const result = await registerSalesOrder(doc._id as Types.ObjectId, actor);
-  const fresh = (await PreorderSubmission.findById(id).exec()) ?? doc;
+  const result = await registerSalesOrder(doc._id, actor);
+  const fresh = (await findSubmission(id)) ?? doc;
   const allocation = result.state === "created" ? await readSubmissionOrder(fresh, { fresh: true }) : null;
   const status = result.state === "created" ? 200 : result.state === "pending" ? 409 : 502;
   return { kind: "ran", status, doc: fresh, result, allocation };
@@ -186,13 +181,11 @@ export type PublishOutcome =
 // the order's fingerprint is remembered so later MK edits show up as "changed since
 // publish" for admins.
 export async function publishSubmission(id: string, published: boolean, actor: SubmitActor): Promise<PublishOutcome> {
-  if (!toObjectId(id)) return { ok: false, status: 404, error: "not found" };
-  await connectDB();
-  const doc = await PreorderSubmission.findById(id).exec();
+  const doc = await findSubmission(id);
   if (!doc) return { ok: false, status: 404, error: "not found" };
   const res = await publishResult(doc, published, actor);
   if (!res.ok) return res;
-  const fresh = (await PreorderSubmission.findById(id).exec()) ?? doc;
+  const fresh = (await findSubmission(id)) ?? doc;
   const allocation = await readSubmissionOrder(fresh);
   return { ok: true, doc: fresh, allocation };
 }
@@ -203,32 +196,23 @@ export type AccessOutcome = { ok: true; access: boolean } | { ok: false; status:
 
 // Unlock the campaign for this customer (idempotent).
 export async function grantCampaignAccess(campaignId: string, partnerMkId: string): Promise<AccessOutcome> {
-  const oid = toObjectId(campaignId);
-  if (!oid) return { ok: false, status: 404, error: "not found" };
-  await connectDB();
-  const campaign = await PreorderCampaign.findById(oid).exec();
+  const campaign = await findCampaign(campaignId);
   if (!campaign) return { ok: false, status: 404, error: "not found" };
   const directory = await getMkCustomer(partnerMkId);
   const partner = directory
     ? { name: directory.name, email: directory.emails?.[0] }
     : await getPartnerById(partnerMkId).then((p) => (p ? { name: p.name, email: p.emails?.[0] } : null));
   if (!partner) return { ok: false, status: 404, error: "Partner not found in Metakocka" };
-  await PreorderAccess.updateOne(
-    { campaignId: campaign._id, partnerMkId },
-    { $setOnInsert: { grantedAt: new Date() }, $set: { partnerName: partner.name, partnerEmail: partner.email } },
-    { upsert: true },
-  ).exec();
+  await grantAccess(campaign._id, { mkId: partnerMkId, ...partner });
   return { ok: true, access: true };
 }
 
 // Take the access away again. Refused once the customer has a preorder (a submission
 // carries access by itself; unlock / delete the preorder first).
 export async function revokeCampaignAccess(campaignId: string, partnerMkId: string): Promise<AccessOutcome> {
-  const oid = toObjectId(campaignId);
-  if (!oid) return { ok: false, status: 404, error: "not found" };
-  await connectDB();
-  const sub = await PreorderSubmission.exists({ campaignId: oid, partnerMkId });
-  if (sub) return { ok: false, status: 409, error: "This customer already has a preorder in this campaign — access cannot be removed." };
-  await PreorderAccess.deleteOne({ campaignId: oid, partnerMkId }).exec();
+  const id = toId(campaignId);
+  if (!id) return { ok: false, status: 404, error: "not found" };
+  if (await hasSubmission(id, partnerMkId)) return { ok: false, status: 409, error: "This customer already has a preorder in this campaign — access cannot be removed." };
+  await getSql()`DELETE FROM preorder_access WHERE campaign_id = ${id} AND partner_mk_id = ${partnerMkId}`;
   return { ok: true, access: false };
 }

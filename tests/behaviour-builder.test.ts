@@ -4,7 +4,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 const h = vi.hoisted(() => ({ user: { sub: "auth0|a", name: "Ana", email: "ana@example.com" } as Record<string, string> | null }));
 vi.mock("@/lib/auth", () => ({ auth0: { getSession: async () => (h.user ? { user: h.user } : null) } }));
 
-import { startMongo, stopMongo, clearMongo } from "./helpers/mongo";
+import { startDb, stopDb, clearDb } from "./helpers/db";
 import * as list from "@/app/api/builder/presets/route";
 import * as one from "@/app/api/builder/presets/[id]/route";
 import * as notes from "@/app/api/builder/presets/[id]/notes/route";
@@ -29,10 +29,10 @@ const patch = async (id: string, body: unknown) => json(await one.PATCH(req(body
 const get = async (id: string) => json(await one.GET(req(), ctx({ id })));
 const tick = () => new Promise((r) => setTimeout(r, 5));
 
-beforeAll(startMongo);
-afterAll(stopMongo);
+beforeAll(startDb);
+afterAll(stopDb);
 beforeEach(async () => {
-  await clearMongo();
+  await clearDb();
   h.user = ANA;
 });
 

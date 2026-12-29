@@ -1,7 +1,4 @@
-import { connectDB } from "@/lib/mongodb";
-import { UserUsage } from "@/models/user-usage";
-import { UserLimit } from "@/models/user-limit";
-import { Conversation } from "@/models/conversation";
+import { assertChatAvailable, CHAT_UNAVAILABLE, ChatUnavailable, purgeChatUser } from "@/lib/chat-db";
 import { getMgmtClient } from "@/lib/mgmt";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
 import { NextRequest, NextResponse } from "next/server";
@@ -57,17 +54,23 @@ export async function DELETE(req: NextRequest) {
   const userId = decodeURIComponent(segments[segments.length - 1]);
   const mgmt = getMgmtClient();
 
+  // The AI data lives in the chat app's database. Check it answers before the user is
+  // gone: afterwards there is no page left to ask for the purge again.
+  if (purge) {
+    try {
+      await assertChatAvailable();
+    } catch (err) {
+      if (err instanceof ChatUnavailable) {
+        return NextResponse.json({ ...CHAT_UNAVAILABLE, error: "The chat app's data cannot be deleted right now. Nothing was deleted." }, { status: 503 });
+      }
+      throw err;
+    }
+  }
+
   await mgmt.users.delete(userId);
   invalidateAuth0Cache();
 
-  if (purge) {
-    await connectDB();
-    await Promise.all([
-      UserUsage.deleteMany({ userId: userId }),
-      UserLimit.deleteOne({ userId: userId }),
-      Conversation.deleteMany({ userId: userId }),
-    ]);
-  }
+  if (purge) await purgeChatUser(userId);
 
   return NextResponse.json({ ok: true });
 }

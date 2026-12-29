@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { ensurePriceBooks } from "@/lib/preorder-pricebooks";
-import { connectDB, PreorderCampaign, toCampaignAdminView, toObjectId } from "@/lib/preorder";
+import { findCampaign, toCampaignAdminView } from "@/lib/preorder";
 import { assignCountries, reorderMarkets, replaceMarkets, upsertMarket } from "@/lib/preorder-markets";
 
 export const runtime = "nodejs";
@@ -9,9 +9,7 @@ export const dynamic = "force-dynamic";
 type RouteParams = { params: Promise<{ id: string }> };
 
 async function load(id: string) {
-  if (!toObjectId(id)) return null;
-  await connectDB();
-  return PreorderCampaign.findById(id).exec();
+  return findCampaign(id);
 }
 
 // GET /api/admin/preorder/campaigns/[id]/markets — the campaign's markets + rules.

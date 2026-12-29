@@ -1,7 +1,5 @@
-import { connectDB } from "@/lib/mongodb";
-import { UserUsage } from "@/models/user-usage";
-import { UserLimit } from "@/models/user-limit";
-import { Conversation } from "@/models/conversation";
+import { chatOrNull, countConversations, listLimits, listUsage } from "@/lib/chat-db";
+import { ChatUnavailableNotice } from "@/components/chat-unavailable";
 import { getMgmtClient } from "@/lib/mgmt";
 import { getCurrentRoles } from "@/lib/current-user";
 import { canImpersonateUser } from "@/lib/portal-impersonation";
@@ -33,18 +31,16 @@ function RoleBadge({ name }: { name: string }) {
 export default async function UserDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { id: rawId } = await params;
   const id = decodeURIComponent(rawId);
-  await connectDB();
   const mgmt = getMgmtClient();
 
-  const [auth0User, usageDocs, limitDoc, convCount, userRolesRes, allRolesRes, viewerRoles] = await Promise.all([
+  const [auth0User, chat, userRolesRes, allRolesRes, viewerRoles] = await Promise.all([
     mgmt.users.get(id),
-    UserUsage.find({ userId: id }),
-    UserLimit.findOne({ userId: id }),
-    Conversation.countDocuments({ userId: id }),
+    chatOrNull(Promise.all([listUsage(id), listLimits(id), countConversations({ userId: id })])),
     mgmt.users.roles.list(id),
     mgmt.roles.list(),
     getCurrentRoles(),
   ]);
+  const [usageDocs, [limitDoc], convCount] = chat ?? [[], [], 0];
   // "View portal as this user" is super-admin only (the API enforces it too).
   const canViewAs = canImpersonateUser(viewerRoles);
 
@@ -64,8 +60,8 @@ export default async function UserDetailPage({ params }: { params: Promise<{ id:
     modelId: u.modelId,
     inputTokens: u.inputTokens,
     outputTokens: u.outputTokens,
-    cacheReadTokens: u.cacheReadTokens ?? 0,
-    cacheCreationTokens: u.cacheCreationTokens ?? 0,
+    cacheReadTokens: u.cacheReadTokens,
+    cacheCreationTokens: u.cacheCreationTokens,
     totalCostUsd: u.totalCostUsd,
   }));
 
@@ -126,29 +122,37 @@ export default async function UserDetailPage({ params }: { params: Promise<{ id:
             </div>
           </div>
 
-          {/* Stats */}
-          <div className="px-4 md:px-8 py-6 border-b border-border/50">
-            <UserDetailStats totalCost={totalCost} convCount={convCount} limitDoc={plainLimit} />
-          </div>
-
-          {/* Usage */}
-          <div className="px-4 md:px-8 py-6 md:py-7 border-b border-border/50">
-            <div className="flex items-center gap-2 mb-4">
-              <h2 className="text-[13px] font-semibold text-foreground">Usage by model</h2>
-              {plainUsage.length > 0 && (
-                <span className="text-[10px] font-semibold text-muted-foreground bg-muted px-2 py-0.5 rounded-full tabular-nums">
-                  {plainUsage.length}
-                </span>
-              )}
+          {!chat ? (
+            <div className="px-4 md:px-8 py-6">
+              <ChatUnavailableNotice />
             </div>
-            <UserUsageTable usageDocs={plainUsage} totalCost={totalCost} />
-          </div>
+          ) : (
+            <>
+              {/* Stats */}
+              <div className="px-4 md:px-8 py-6 border-b border-border/50">
+                <UserDetailStats totalCost={totalCost} convCount={convCount} limitDoc={plainLimit} />
+              </div>
 
-          {/* Conversations */}
-          <div className="px-4 md:px-8 py-6 md:py-7">
-            <h2 className="text-[13px] font-semibold text-foreground mb-4">Conversations</h2>
-            <UserConversations userId={id} />
-          </div>
+              {/* Usage */}
+              <div className="px-4 md:px-8 py-6 md:py-7 border-b border-border/50">
+                <div className="flex items-center gap-2 mb-4">
+                  <h2 className="text-[13px] font-semibold text-foreground">Usage by model</h2>
+                  {plainUsage.length > 0 && (
+                    <span className="text-[10px] font-semibold text-muted-foreground bg-muted px-2 py-0.5 rounded-full tabular-nums">
+                      {plainUsage.length}
+                    </span>
+                  )}
+                </div>
+                <UserUsageTable usageDocs={plainUsage} totalCost={totalCost} />
+              </div>
+
+              {/* Conversations */}
+              <div className="px-4 md:px-8 py-6 md:py-7">
+                <h2 className="text-[13px] font-semibold text-foreground mb-4">Conversations</h2>
+                <UserConversations userId={id} />
+              </div>
+            </>
+          )}
         </div>
 
         {/* ── Sidebar ──────────────────────────────────────────────────────── */}

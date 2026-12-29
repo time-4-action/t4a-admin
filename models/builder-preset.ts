@@ -5,7 +5,9 @@
 // `config` is the builder's own state blob (opaque to the server). Each save
 // also carries a notes thread and a capped version history so any teammate can
 // see who changed what and revert.
-import mongoose, { Schema, Document, Model, Types } from "mongoose";
+import { newId, toId } from "@/lib/db";
+import { date, list, record, text, verbatim } from "@/lib/schema";
+import { defineTable } from "@/lib/table";
 
 // Who did something — stamped server-side from the Auth0 session.
 export interface IPresetActor {
@@ -15,7 +17,7 @@ export interface IPresetActor {
 }
 
 export interface IPresetNote {
-  _id: Types.ObjectId;
+  _id: string;
   author: IPresetActor;
   text: string;
   createdAt: Date;
@@ -25,14 +27,15 @@ export interface IPresetNote {
 // replaced it, stamped with the version name it was saved under, who had saved
 // that state, and when.
 export interface IPresetVersion {
-  _id: Types.ObjectId;
+  _id: string;
   config: unknown;
   label: string; // the version name that state was saved under
   savedBy: IPresetActor;
   savedAt: Date;
 }
 
-export interface IBuilderPreset extends Document {
+export interface IBuilderPreset {
+  _id: string;
   userId: string; // Auth0 sub — the creator (kept for legacy docs)
   userEmail?: string | null;
   userName?: string | null;
@@ -47,56 +50,32 @@ export interface IBuilderPreset extends Document {
   updatedAt: Date;
 }
 
-const ActorSchema = new Schema<IPresetActor>(
+const actorFields = { id: text({ default: "" }), name: text({ default: "" }), email: text({ default: "" }) };
+const actor = record(actorFields, { required: true });
+
+export const builderPresets = defineTable<IBuilderPreset>(
+  "builder_presets",
   {
-    id: { type: String, default: "" },
-    name: { type: String, default: "" },
-    email: { type: String, default: "" },
+    userId: text({ required: true }),
+    userEmail: text({ default: null }),
+    userName: text({ default: null }),
+    builder: text({ required: true }),
+    name: text({ required: true }),
+    config: verbatim({ required: true }),
+    versionLabel: text({ default: null }),
+    updatedBy: record(actorFields, { default: null }),
+    notes: list(record({ _id: text({ default: newId }), author: actor, text: text({ required: true }), createdAt: date({ default: () => new Date() }) })),
+    versions: list(
+      record({ _id: text({ default: newId }), config: verbatim({ required: true }), label: text({ default: "" }), savedBy: actor, savedAt: date({ required: true }) }),
+    ),
   },
-  { _id: false },
+  { config: "json", updatedBy: "jsonb", notes: "jsonb", versions: "json" },
 );
 
-const NoteSchema = new Schema<IPresetNote>(
-  {
-    author: { type: ActorSchema, required: true },
-    text: { type: String, required: true },
-    createdAt: { type: Date, default: Date.now },
-  },
-  { _id: true },
-);
-
-const VersionSchema = new Schema<IPresetVersion>(
-  {
-    config: { type: Schema.Types.Mixed, required: true },
-    label: { type: String, default: "" },
-    savedBy: { type: ActorSchema, required: true },
-    savedAt: { type: Date, required: true },
-  },
-  { _id: true },
-);
-
-const BuilderPresetSchema = new Schema<IBuilderPreset>(
-  {
-    userId: { type: String, required: true, index: true },
-    userEmail: { type: String, default: null },
-    userName: { type: String, default: null },
-    builder: { type: String, required: true },
-    name: { type: String, required: true },
-    config: { type: Schema.Types.Mixed, required: true },
-    versionLabel: { type: String, default: null },
-    updatedBy: { type: ActorSchema, default: null },
-    notes: { type: [NoteSchema], default: [] },
-    versions: { type: [VersionSchema], default: [] },
-  },
-  { timestamps: true },
-);
-
-// Keep the version history bounded — the newest snapshots win.
 export const MAX_PRESET_VERSIONS = 30;
 
-// List saves for one builder, newest first.
-BuilderPresetSchema.index({ builder: 1, updatedAt: -1 });
-
-export const BuilderPreset: Model<IBuilderPreset> =
-  mongoose.models.BuilderPreset ??
-  mongoose.model<IBuilderPreset>("BuilderPreset", BuilderPresetSchema);
+/** One saved build; null for an unknown or malformed id. */
+export async function findPreset(id: string): Promise<IBuilderPreset | null> {
+  const key = toId(id);
+  return key ? builderPresets.findById(key) : null;
+}

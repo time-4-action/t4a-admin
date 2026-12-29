@@ -12,22 +12,20 @@ import "server-only";
 // next number after the partner's last. Without that flag a partner whose preorder is
 // submitted gets 409 `locked`, exactly as before.
 //
-// Race safety without optimistic concurrency: every write is ONE atomic
-// findOneAndUpdate whose filter includes `status: "draft"`. A new preorder upserts into
-// the unique (campaignId, partnerMkId, seq) slot: when another tab submitted that slot
-// first, the filter misses, the upsert tries to insert a second document and the unique
-// index rejects it (E11000) ⇒ 409 `locked`. An existing draft is updated by _id without
-// upsert; a miss means it was submitted meanwhile ⇒ 409 `locked`. Two browser tabs
+// Race safety without optimistic concurrency: every write is ONE atomic statement that
+// only touches a row whose status is `draft`. A new preorder is an upsert into the
+// unique (campaign_id, partner_mk_id, seq) slot: when another tab submitted that slot
+// first, the conflicting row is no longer a draft, nothing is written and no row comes
+// back ⇒ 409 `locked`. An existing draft is updated by id; no row back means it was
+// submitted meanwhile ⇒ 409 `locked`. Two browser tabs
 // submitting at once therefore produce exactly one transition; the loser never reaches
 // Metakocka.
 
+import { getSql, jsonParam } from "@/lib/db";
 import {
-  connectDB,
-  PreorderCampaign,
-  PreorderSubmission,
+  findCampaign,
+  findSubmission,
   loadEffectiveCampaignForPartner,
-  toObjectId,
-  ensureSubmissionSlots,
   partnerSubmissions,
   defaultSubmission,
   type PartnerFacts,
@@ -40,7 +38,7 @@ import { actorSubmittedBy, registerSalesOrder, type SubmitActor, type RegisterRe
 import type { MkOrderPort } from "@/lib/preorder-mk";
 import { buildCommercialSnapshot } from "@/lib/preorder-snapshot";
 import type { IPreorderCampaign } from "@/models/preorder-campaign";
-import type { IPreorderSubmission, ISubmissionLine } from "@/models/preorder-submission";
+import { submissions, updateSubmission, type IPreorderSubmission, type ISubmissionLine } from "@/models/preorder-submission";
 import type { MkPartner } from "@/types/documents";
 import { buyerOrderKey, computePricedOrder, flattenRows, totalsNet, type PreorderTerms } from "@/types/preorder";
 import type { VatConfig } from "@/lib/pricing";
@@ -68,16 +66,42 @@ export type SubmitResult =
   | { ok: true; doc: IPreorderSubmission; dropped: string[]; register: RegisterResult | null }
   | { ok: false; status: number; error: SubmitError; message: string; doc?: IPreorderSubmission | null };
 
-function isDuplicateKey(err: unknown): boolean {
-  return !!err && typeof err === "object" && (err as { code?: number }).code === 11000;
+// Write a draft (save) or turn it into a submitted preorder. `slot` names the row: an
+// existing draft by id, or the partner's place in the campaign for a new one. Null when
+// that row is not a draft (any more) — nothing was written then.
+type Slot = { id: string } | { campaignId: string; partnerMkId: string; seq: number };
+
+async function writeDraft(slot: Slot, set: Partial<IPreorderSubmission>, submitAt: Date | null): Promise<IPreorderSubmission | null> {
+  return (await getSql().begin(async (tx) => {
+    const now = new Date();
+    const values = { ...submissions.columns(tx, submissions.cast(set)), updatedAt: now };
+    const revision = tx`submit_revision = preorder_submissions.submit_revision + ${submitAt ? 1 : 0}`;
+    const [row] =
+      "id" in slot
+        ? await tx`UPDATE preorder_submissions SET ${tx(values)}, ${revision} WHERE id = ${slot.id} AND status = 'draft' RETURNING *`
+        : await tx`
+            INSERT INTO preorder_submissions ${tx(
+              submissions.newRow(tx, { ...slot, ...set, ...(submitAt ? { submitRevision: 1, firstSubmittedAt: submitAt } : {}) }, { now }),
+            )}
+            ON CONFLICT (campaign_id, partner_mk_id, seq) DO UPDATE SET ${tx(values)}, ${revision}
+              WHERE preorder_submissions.status = 'draft'
+            RETURNING *`;
+    if (!row) return null;
+    const doc = submissions.fromRow(row);
+    if (submitAt) {
+      // Deterministic key; also recomputable from id + revision by the retry path.
+      const buyerOrder = buyerOrderKey(doc._id, doc.submitRevision || 1);
+      await tx`UPDATE preorder_submissions SET mk_order = mk_order || ${jsonParam(tx, { buyerOrder })} WHERE id = ${doc._id}`;
+      doc.mkOrder = { ...doc.mkOrder!, buyerOrder };
+    }
+    return doc;
+  })) as IPreorderSubmission | null;
 }
 
 export async function saveOrSubmitPreorder(input: SubmitInput): Promise<SubmitResult> {
-  await connectDB();
   const { campaignDoc, partner, actor } = input;
   const now = input.now ?? new Date();
-  const campaignId = toObjectId(String(campaignDoc._id));
-  if (!campaignId) return { ok: false, status: 400, error: "invalid", message: "invalid campaign" };
+  const campaignId = campaignDoc._id;
 
   // 1. What THIS partner may order: the effective campaign (hidden rows are gone).
   const vat = input.vat ?? (await getVatSettings());
@@ -159,7 +183,6 @@ export async function saveOrSubmitPreorder(input: SubmitInput): Promise<SubmitRe
   };
 
   // Which preorder this write goes to (see the header comment).
-  await ensureSubmissionSlots();
   const subs = await partnerSubmissions(campaignId, partner.mkId);
   const lockedResult = (doc: IPreorderSubmission | null): SubmitResult => ({
     ok: false,
@@ -170,15 +193,15 @@ export async function saveOrSubmitPreorder(input: SubmitInput): Promise<SubmitRe
   });
   let existing: IPreorderSubmission | null;
   if (input.submissionId) {
-    existing = subs.find((s) => String(s._id) === input.submissionId) ?? null;
+    existing = subs.find((s) => s._id === input.submissionId) ?? null;
     if (!existing) return { ok: false, status: 404, error: "invalid", message: "Preorder not found." };
   } else {
     existing = subs.find((s) => s.status === "draft") ?? null;
   }
-  let slot: Record<string, unknown>;
+  let slot: Slot;
   if (existing) {
     if (existing.status !== "draft") return lockedResult(existing);
-    slot = { _id: existing._id };
+    slot = { id: existing._id };
   } else if (subs.length === 0) {
     slot = { campaignId, partnerMkId: partner.mkId, seq: 1 };
   } else if (campaignDoc.allowMultiplePreorders) {
@@ -186,7 +209,6 @@ export async function saveOrSubmitPreorder(input: SubmitInput): Promise<SubmitRe
   } else {
     return lockedResult(defaultSubmission(subs));
   }
-  const upsert = !existing;
 
   // Line fulfilment fields are legacy; carry them over unchanged for surviving rows.
   const prevByRow = new Map((existing?.lines ?? []).map((l) => [l.rowId, l]));
@@ -212,72 +234,43 @@ export async function saveOrSubmitPreorder(input: SubmitInput): Promise<SubmitRe
 
   const identity = { partnerName: partner.name, partnerEmail: partner.email ?? undefined };
 
-  // 2. One atomic upsert per action.
-  let doc: IPreorderSubmission | null;
-  try {
-    if (!submit) {
-      doc = await PreorderSubmission.findOneAndUpdate(
-        { ...slot, status: "draft" },
-        { $set: { lines, totals, terms: termsDoc, ...identity } },
-        { upsert, returnDocument: "after", setDefaultsOnInsert: true },
-      ).exec();
-    } else {
-      const snapshot = buildCommercialSnapshot(effective, cleanQty, now, vat);
-      doc = await PreorderSubmission.findOneAndUpdate(
-        { ...slot, status: "draft" },
-        {
-          $set: {
-            status: "submitted",
-            submittedAt: now,
-            lines,
-            totals,
-            terms: termsDoc,
-            ...identity,
-            snapshot: { ...snapshot, resolvedAt: now, deadline: snapshot.deadline ? new Date(snapshot.deadline) : null },
-            submitSource: actor.source,
-            submittedBy: actorSubmittedBy(actor),
-            resultPublishedToCustomer: false,
-            publishedHash: null,
-            unlockRequestNote: null,
-            unlockRequestedAt: null,
-            // A fresh registration window for this revision (whole object: a draft
-            // carries `mkOrder: null`, which dotted $set/$inc paths cannot extend).
-            mkOrder: { state: "pending", buyerOrder: null, attempts: 1, lastError: null, lockedAt: now, lastAttemptAt: now, lastSeen: null },
-          },
-          $inc: { submitRevision: 1 },
-          $setOnInsert: { firstSubmittedAt: now },
-        },
-        { upsert, returnDocument: "after", setDefaultsOnInsert: true },
-      ).exec();
-      if (doc) {
-        // Deterministic key; also recomputable from _id + revision by the retry path.
-        const key = buyerOrderKey(String(doc._id), doc.submitRevision || 1);
-        await PreorderSubmission.updateOne({ _id: doc._id }, { $set: { "mkOrder.buyerOrder": key } }).exec();
-        doc.mkOrder = { ...(doc.mkOrder ?? { state: "pending", attempts: 1 }), buyerOrder: key };
-        if (!doc.firstSubmittedAt) doc.firstSubmittedAt = now;
-      }
-    }
-  } catch (err) {
-    if (isDuplicateKey(err)) {
-      const taken = await PreorderSubmission.findOne(slot).exec();
-      return lockedResult(taken);
-    }
-    throw err;
+  // 2. One atomic write per action.
+  let set: Partial<IPreorderSubmission> = { lines, totals, terms: termsDoc, ...identity };
+  if (submit) {
+    const snapshot = buildCommercialSnapshot(effective, cleanQty, now, vat);
+    set = {
+      ...set,
+      status: "submitted",
+      submittedAt: now,
+      snapshot: { ...snapshot, resolvedAt: now, deadline: snapshot.deadline ? new Date(snapshot.deadline) : null },
+      submitSource: actor.source as IPreorderSubmission["submitSource"],
+      submittedBy: actorSubmittedBy(actor),
+      resultPublishedToCustomer: false,
+      publishedHash: null,
+      unlockRequestNote: null,
+      unlockRequestedAt: null,
+      // A fresh registration window for this revision.
+      mkOrder: { state: "pending", buyerOrder: null, attempts: 1, lastError: null, lockedAt: now, lastAttemptAt: now, lastSeen: null },
+    };
   }
-  // Updating an existing draft by _id: a miss means it was submitted meanwhile.
-  if (!doc && existing) return lockedResult(await PreorderSubmission.findById(existing._id).exec());
-  if (!doc) return { ok: false, status: 500, error: "invalid", message: "could not save the submission" };
+  let doc = await writeDraft(slot, set, submit ? now : null);
+  // No draft there: it was submitted meanwhile.
+  if (!doc) {
+    const taken = existing ? await findSubmission(existing._id) : (await partnerSubmissions(campaignId, partner.mkId)).find((s) => "seq" in slot && s.seq === slot.seq);
+    return lockedResult(taken ?? null);
+  }
+  if (submit && !doc.firstSubmittedAt) doc.firstSubmittedAt = now;
 
   // 3. Immediate Metakocka registration (the transition above holds the lock).
   let register: RegisterResult | null = null;
   if (submit) {
-    register = await registerSalesOrder(doc._id as import("mongoose").Types.ObjectId, actor, {
+    register = await registerSalesOrder(doc._id, actor, {
       port: input.port,
       lockHeld: true,
       partner: partner.mk ?? null,
       now,
     });
-    const fresh = await PreorderSubmission.findById(doc._id).exec();
+    const fresh = await findSubmission(doc._id);
     if (fresh) doc = fresh;
   }
 
@@ -295,12 +288,11 @@ export async function repriceSubmission(
   doc: IPreorderSubmission,
   opts: { vat?: VatConfig; now?: Date; partner?: MkPartner | null } = {}, // tests inject the partner
 ): Promise<RepriceResult> {
-  await connectDB();
   if (doc.status !== "submitted") return { ok: false, status: 409, error: "invalid", message: "Only a submitted preorder can be re-priced." };
   if (doc.mkSalesOrder?.mkId && (!doc.mkOrder || doc.mkOrder.state === "created")) {
     return { ok: false, status: 409, error: "has-order", message: "This preorder already has a Metakocka order — detach it first." };
   }
-  const campaignDoc = await PreorderCampaign.findById(doc.campaignId).exec();
+  const campaignDoc = await findCampaign(doc.campaignId);
   if (!campaignDoc) return { ok: false, status: 404, error: "invalid", message: "Campaign not found." };
 
   const directory = await getMkCustomer(doc.partnerMkId);
@@ -342,10 +334,9 @@ export async function repriceSubmission(
   const now = opts.now ?? new Date();
   const snapshot = buildCommercialSnapshot(effective, quantities, now, vat);
   const totals = computePricedOrder(effective, quantities).totals;
-  const fresh = await PreorderSubmission.findOneAndUpdate(
-    { _id: doc._id },
-    { $set: { totals, snapshot: { ...snapshot, resolvedAt: now, deadline: snapshot.deadline ? new Date(snapshot.deadline) : null } } },
-    { returnDocument: "after" },
-  ).exec();
+  const fresh = await updateSubmission(doc._id, {
+    totals,
+    snapshot: { ...snapshot, resolvedAt: now, deadline: snapshot.deadline ? new Date(snapshot.deadline) : null },
+  });
   return fresh ? { ok: true, doc: fresh } : { ok: false, status: 404, error: "invalid", message: "Preorder not found." };
 }

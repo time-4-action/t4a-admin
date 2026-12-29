@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { Types } from "mongoose";
-import { startMongo, stopMongo, clearMongo } from "./helpers/mongo";
-import { PreorderSubmission } from "@/models/preorder-submission";
+import { newId } from "@/lib/db";
+import { startDb, stopDb, clearDb, create } from "./helpers/db";
+import { submissions } from "@/models/preorder-submission";
 import { annotatePreorderOrders, customerMayViewDocument, filterCustomerVisible, preorderVisibility } from "@/lib/preorder-visibility";
 import type { DocDetail, DocSummary } from "@/types/documents";
 
@@ -15,8 +15,8 @@ function invoice(mkId: string): DocSummary {
 }
 
 async function sub(over: Record<string, unknown>) {
-  return PreorderSubmission.create({
-    campaignId: new Types.ObjectId(),
+  return create(submissions, {
+    campaignId: newId(),
     partnerMkId: "p1",
     partnerName: "P",
     status: "submitted",
@@ -24,9 +24,9 @@ async function sub(over: Record<string, unknown>) {
   });
 }
 
-beforeAll(startMongo);
-afterAll(stopMongo);
-beforeEach(clearMongo);
+beforeAll(startDb);
+afterAll(stopDb);
+beforeEach(clearDb);
 
 describe("customer Documents visibility", () => {
   it("hides unpublished registered orders, shows published ones, leaves everything else alone", async () => {
@@ -57,8 +57,8 @@ describe("customer Documents visibility", () => {
   });
 
   it("another partner's records never affect this partner", async () => {
-    await PreorderSubmission.create({
-      campaignId: new Types.ObjectId(),
+    await create(submissions, {
+      campaignId: newId(),
       partnerMkId: "p2",
       partnerName: "Other",
       status: "submitted",

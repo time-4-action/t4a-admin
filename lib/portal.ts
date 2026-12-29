@@ -169,7 +169,7 @@ export type PortalAccess = {
 export async function getPortalAccess(): Promise<PortalAccess> {
   const viewer = await getPortalViewer();
   if (!viewer.partner) return { partner: null, accounts: [], scope: ALL_ACCOUNTS, impersonating: viewer.impersonating };
-  // A Mongo hiccup must not take the plain customer portal down with it.
+  // A database hiccup must not take the plain customer portal down with it.
   const clients: AgentClient[] = await getAgentClients(viewer.partner.mkId).catch(() => []);
   const accounts = portalAccountsFor(viewer.partner, clients);
   const raw = (await cookies()).get(PORTAL_SCOPE_COOKIE)?.value;

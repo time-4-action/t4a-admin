@@ -9,7 +9,7 @@ vi.mock("@/lib/metakocka", async (importOriginal) => ({
   getPartnerById: async (id: string) => h.list.find((p) => p.mkId === id) ?? null,
 }));
 
-import { startMongo, stopMongo, clearMongo } from "./helpers/mongo";
+import { startDb, stopDb, clearDb } from "./helpers/db";
 import { seedCustomer } from "./helpers/seed";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
 import {
@@ -28,10 +28,10 @@ async function synced() {
   throw new Error("sync did not finish");
 }
 
-beforeAll(startMongo);
-afterAll(stopMongo);
+beforeAll(startDb);
+afterAll(stopDb);
 beforeEach(async () => {
-  await clearMongo();
+  await clearDb();
   invalidateAuth0Cache();
   h.list = [];
   h.fail = false;

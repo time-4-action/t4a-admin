@@ -113,7 +113,7 @@ export const BRIDGE_ROUTES: BridgeRoute[] = [
     GET: "GET /api/admin/preorder/campaigns/[id]/customers/geo — per-country customer counts\n(directory + campaign-scoped, split by kind), country names, and the directory\nsync status. Feeds the summary strip and the Countries table.",
   } },
   { pattern: "/api/admin/preorder/campaigns/[id]/customers", mod: r9 as unknown as BridgeRoute["mod"], header: "", methods: {
-    GET: "GET /api/admin/preorder/campaigns/[id]/customers?q=&kind=&country=&market=&access=&stage=&override=&page=\nThe Customers view: directory rows joined with this campaign's access / submission /\nrule state and the resolved market. Mongo only.",
+    GET: "GET /api/admin/preorder/campaigns/[id]/customers?q=&kind=&country=&market=&access=&stage=&override=&page=\nThe Customers view: directory rows joined with this campaign's access / submission /\nrule state and the resolved market. Database only.",
   } },
   { pattern: "/api/admin/preorder/campaigns/[id]/effective", mod: r10 as unknown as BridgeRoute["mod"], header: "", methods: {
     GET: "GET /api/admin/preorder/campaigns/[id]/effective?partnerMkId= — the campaign exactly\nas ONE partner sees it (admin preview / \"fill for customer\"). Uses the directory\nrecord when present (no MK call); falls back to a live partner read.",

@@ -1,27 +1,23 @@
 import "server-only";
 
-// Server-side data helpers for the Preorder module: connect to Mongo and map the
-// mongoose documents (models/preorder-*.ts) to the wire views (types/preorder.ts).
+// Server-side data helpers for the Preorder module: map the stored records
+// (models/preorder-*.ts) to the wire views (types/preorder.ts).
 // Shared by both the admin (/api/admin/preorder) and portal (/api/portal/preorder)
 // route groups. The effective-campaign entry point for a partner lives here too
 // (loadEffectiveCampaignForPartner) so every consumer resolves the same way.
 
 import { randomBytes } from "crypto";
-import { Types } from "mongoose";
-import { connectDB } from "@/lib/mongodb";
+import { getSql, toId } from "@/lib/db";
 import {
-  PreorderCampaign,
+  editCampaign,
+  findCampaign,
   type ICommercialConfig,
   type ICustomerRule,
   type IPreorderCampaign,
   type IPreorderMarket,
 } from "@/models/preorder-campaign";
-import {
-  PreorderSubmission,
-  type ICommercialSnapshot,
-  type IPreorderSubmission,
-} from "@/models/preorder-submission";
-import { PreorderAccess, type IPreorderAccess } from "@/models/preorder-access";
+import { findSubmission, submissions, type ICommercialSnapshot, type IPreorderSubmission } from "@/models/preorder-submission";
+import { grantAccess, hasAccessGrant, type IPreorderAccess } from "@/models/preorder-access";
 import { countryIsoFromPartner, type CountrySource } from "@/lib/countries";
 import { normalizeIso } from "@/lib/countries-client";
 import { resolveEffectiveCampaign, resolvePartnerContext, type PartnerContext } from "@/lib/preorder-effective";
@@ -56,8 +52,6 @@ import {
   type PriceMode,
 } from "@/types/preorder";
 
-export { connectDB };
-
 // A URL-safe secret for a campaign's invite link.
 export function genShareToken(): string {
   return randomBytes(18).toString("base64url");
@@ -65,55 +59,32 @@ export function genShareToken(): string {
 
 // Ensure a campaign has an invite token (backfills legacy campaigns), returning it.
 export async function ensureShareToken(doc: IPreorderCampaign): Promise<string> {
-  if (!doc.shareToken) {
-    doc.shareToken = genShareToken();
-    await doc.save();
-  }
-  return doc.shareToken;
+  if (doc.shareToken) return doc.shareToken;
+  return editCampaign(doc, (d) => (d.shareToken ||= genShareToken()));
 }
 
 // Whether a partner may see/fill a campaign: they hold an access grant OR already
 // have a submission on it. THE invite boundary — nothing about markets, countries or
 // customer rules ever grants access.
 export async function partnerHasCampaignAccess(
-  campaignId: Types.ObjectId | string,
+  campaignId: string,
   partnerMkId: string,
 ): Promise<boolean> {
-  const oid = typeof campaignId === "string" ? toObjectId(campaignId) : campaignId;
-  if (!oid) return false;
-  const [access, sub] = await Promise.all([
-    PreorderAccess.exists({ campaignId: oid, partnerMkId }),
-    PreorderSubmission.exists({ campaignId: oid, partnerMkId }),
-  ]);
-  return !!(access || sub);
+  const id = toId(campaignId);
+  if (!id) return false;
+  const [access, sub] = await Promise.all([hasAccessGrant(id, partnerMkId), hasSubmission(id, partnerMkId)]);
+  return access || sub;
 }
 
-// One-time migration for databases made before multiple preorders: every existing
-// submission becomes preorder 1 (`seq: 1`), the (campaignId, partnerMkId, seq) unique
-// index is created, and the old (campaignId, partnerMkId) unique index — which would
-// refuse a second preorder — is dropped. Idempotent; runs once per process before the
-// first write that creates a preorder. A failure is logged and retried next time.
-const OLD_SLOT_INDEX = "campaignId_1_partnerMkId_1";
-let slotsReady: Promise<void> | null = null;
-export function ensureSubmissionSlots(opts: { force?: boolean } = {}): Promise<void> {
-  if (opts.force) slotsReady = null;
-  slotsReady ??= (async () => {
-    const col = PreorderSubmission.collection;
-    await col.updateMany({ seq: { $exists: false } }, { $set: { seq: 1 } });
-    await col.createIndex({ campaignId: 1, partnerMkId: 1, seq: 1 }, { unique: true });
-    const indexes = await col.indexes().catch(() => [] as { name?: string }[]);
-    if (indexes.some((i) => i.name === OLD_SLOT_INDEX)) await col.dropIndex(OLD_SLOT_INDEX);
-  })().catch((err) => {
-    slotsReady = null;
-    console.error("[preorder] could not migrate submission slots:", err);
-    throw err;
-  });
-  return slotsReady;
+export async function hasSubmission(campaignId: string, partnerMkId: string): Promise<boolean> {
+  const [r] = await getSql()`SELECT 1 FROM preorder_submissions WHERE campaign_id = ${campaignId} AND partner_mk_id = ${partnerMkId} LIMIT 1`;
+  return !!r;
 }
 
 // The preorders a partner has in one campaign, oldest first.
-export async function partnerSubmissions(campaignId: Types.ObjectId, partnerMkId: string): Promise<IPreorderSubmission[]> {
-  return PreorderSubmission.find({ campaignId, partnerMkId }).sort({ seq: 1, createdAt: 1 }).exec();
+export async function partnerSubmissions(campaignId: string, partnerMkId: string): Promise<IPreorderSubmission[]> {
+  const rows = await getSql()`SELECT * FROM preorder_submissions WHERE campaign_id = ${campaignId} AND partner_mk_id = ${partnerMkId} ORDER BY seq`;
+  return rows.map(submissions.fromRow);
 }
 
 // Which preorder the fill page opens when none is named: the open draft, else the
@@ -151,7 +122,7 @@ export function iso(d?: Date | null): string | null {
 // ── sanitizers (admin-authored configuration) ─────────────────────────────────
 
 // Clean the volume-discount ladder a builder sends up: keep it in range (a % outside
-// 0–100 would fail schema validation and reject the whole save), give every tier an id,
+// 0–100 would fail validation and reject the whole save), give every tier an id,
 // and store it sorted by threshold so every reader sees the same ladder.
 export function sanitizeTiers(tiers: unknown): PreorderTier[] {
   if (!Array.isArray(tiers)) return [];
@@ -241,7 +212,7 @@ export function sanitizeCustomerRule(raw: unknown, partnerMkId: string, updatedB
   };
 }
 
-// ── mongoose → wire ───────────────────────────────────────────────────────────
+// ── stored → wire ───────────────────────────────────────────────────────────
 
 function configView(c?: ICommercialConfig | null): CommercialConfig {
   if (!c) return {};
@@ -267,19 +238,6 @@ function configView(c?: ICommercialConfig | null): CommercialConfig {
   return out;
 }
 
-// Mongoose materialises sub-documents with every path present (as `undefined`), so a
-// plain `toObject()` would not tell inherit from override; read the raw doc instead.
-function rawConfig(doc: { config?: unknown }): ICommercialConfig | null {
-  const c = doc.config as (ICommercialConfig & { toObject?: () => ICommercialConfig }) | undefined;
-  if (!c) return null;
-  const plain = typeof c.toObject === "function" ? c.toObject() : c;
-  const out: ICommercialConfig = {};
-  for (const k of ["partnerPricelist", "currency", "deadline", "note", "minOrderAmount", "hiddenIds", "exposedIds", "tiersByTab", "vatMode", "vatRate", "vatCompanies", "priceMode", "rrpDiscountPct"] as const) {
-    if (plain[k] !== undefined) (out as Record<string, unknown>)[k] = plain[k];
-  }
-  return out;
-}
-
 export function marketView(m: IPreorderMarket): PreorderMarket {
   return {
     id: m.id,
@@ -287,7 +245,7 @@ export function marketView(m: IPreorderMarket): PreorderMarket {
     color: m.color,
     countries: [...m.countries],
     kinds: [...(m.kinds ?? [])],
-    config: configView(rawConfig(m)),
+    config: configView(m.config),
     updatedAt: iso(m.updatedAt),
   };
 }
@@ -298,7 +256,7 @@ export function customerRuleView(r: ICustomerRule): CustomerRule {
     partnerName: r.partnerName,
     marketId: r.marketId ?? null,
     countryIso: r.countryIso ?? null,
-    config: configView(rawConfig(r)),
+    config: configView(r.config),
     note: r.note ?? null,
     updatedAt: iso(r.updatedAt),
     updatedBy: r.updatedBy ?? null,
@@ -323,9 +281,7 @@ export function toCampaignView(doc: IPreorderCampaign): CampaignView {
     rrpPricelist: doc.rrpPricelist ?? null,
     partnerPricelist: doc.partnerPricelist ?? null,
     allowMultiplePreorders: !!doc.allowMultiplePreorders,
-    tabs: (typeof (doc.tabs as unknown as { toObject?: () => unknown }).toObject === "function"
-      ? (doc.tabs as unknown as { toObject: () => PreorderTab[] }).toObject()
-      : doc.tabs) as unknown as PreorderTab[],
+    tabs: doc.tabs as unknown as PreorderTab[],
     createdBy: doc.createdBy ?? null,
     createdAt: iso(doc.createdAt),
     updatedAt: iso(doc.updatedAt),
@@ -382,10 +338,6 @@ export function toCampaignSummary(
 
 export function snapshotView(s?: ICommercialSnapshot | null): CommercialSnapshot | null {
   if (!s) return null;
-  const tiersRaw = s.sources?.tiers;
-  const tiers: Record<string, "campaign" | "market" | "customer"> = {};
-  if (tiersRaw instanceof Map) for (const [k, v] of tiersRaw) tiers[k] = v;
-  else if (tiersRaw && typeof tiersRaw === "object") Object.assign(tiers, tiersRaw);
   return {
     resolvedAt: iso(s.resolvedAt) ?? new Date(0).toISOString(),
     countryIso: s.countryIso ?? null,
@@ -403,7 +355,7 @@ export function snapshotView(s?: ICommercialSnapshot | null): CommercialSnapshot
       minOrderAmount: s.sources?.minOrderAmount ?? "campaign",
       vat: s.sources?.vat ?? "campaign",
       priceMode: s.sources?.priceMode ?? "campaign",
-      tiers,
+      tiers: { ...s.sources?.tiers },
     },
     tabs: (s.tabs ?? []).map((t) => ({
       tabId: t.tabId,
@@ -608,19 +560,10 @@ export function toSubmissionSummary(doc: IPreorderSubmission, countryIso?: strin
 export async function submissionCountsByCampaign(
   campaignIds: string[],
 ): Promise<Record<string, number>> {
-  const ids = campaignIds.map(toObjectId).filter(Boolean) as Types.ObjectId[];
-  if (ids.length === 0) return {};
-  const rows = await PreorderSubmission.aggregate<{ _id: unknown; n: number }>([
-    { $match: { campaignId: { $in: ids } } },
-    { $group: { _id: "$campaignId", n: { $sum: 1 } } },
-  ]);
-  const out: Record<string, number> = {};
-  for (const r of rows) out[String(r._id)] = r.n;
-  return out;
-}
-
-export function toObjectId(id: string): Types.ObjectId | null {
-  return Types.ObjectId.isValid(id) ? new Types.ObjectId(id) : null;
+  if (campaignIds.length === 0) return {};
+  const rows = await getSql()<{ campaignId: string; n: number }[]>`
+    SELECT campaign_id, count(*)::int AS n FROM preorder_submissions WHERE campaign_id = ANY(${campaignIds}) GROUP BY campaign_id`;
+  return Object.fromEntries(rows.map((r) => [r.campaignId, r.n]));
 }
 
 // ── effective campaign for ONE partner (the single entry point) ───────────────
@@ -649,7 +592,7 @@ export function partnerContextFor(campaign: PreorderCampaignAdmin, partner: Part
   return resolvePartnerContext(campaign, partner.mkId, iso, source, kind);
 }
 
-// Async because the global VAT table is read from Mongo (pass `vat` to reuse one
+// Async because the global VAT table is read from the database (pass `vat` to reuse one
 // read across many partners, e.g. in customer tables).
 export async function loadEffectiveCampaignForPartner(
   campaignDoc: IPreorderCampaign,
@@ -661,4 +604,4 @@ export async function loadEffectiveCampaignForPartner(
   return resolveEffectiveCampaign(admin, partnerContextFor(admin, partner), vat);
 }
 
-export { PreorderCampaign, PreorderSubmission, PreorderAccess };
+export { editCampaign, findCampaign, findSubmission, grantAccess, hasAccessGrant, toId };

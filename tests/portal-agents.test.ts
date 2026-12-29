@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { startMongo, stopMongo, clearMongo } from "./helpers/mongo";
-import { PortalAgent } from "@/models/portal-agent";
-import { MkCustomer } from "@/models/mk-customer";
+import { startDb, stopDb, clearDb, count, create } from "./helpers/db";
+import { portalAgents } from "@/models/portal-agent";
+import { mkCustomers } from "@/models/mk-customer";
 import { agentsOfClients, deleteAgent, getAgent, getAgentClients, listAgents, resolveCustomerLines, saveAgent } from "@/lib/portal-agents";
 import { ALL_ACCOUNTS, normalizeAgentClients, portalAccountsFor, resolvePortalScope } from "@/types/portal-agent";
 
@@ -73,9 +73,9 @@ describe("resolvePortalScope", () => {
 });
 
 describe("agent storage", () => {
-  beforeAll(startMongo);
-  afterAll(stopMongo);
-  beforeEach(clearMongo);
+  beforeAll(startDb);
+  afterAll(stopDb);
+  beforeEach(clearDb);
 
   it("a customer without an agent record has no clients", async () => {
     expect(await getAgentClients("p1")).toEqual([]);
@@ -143,18 +143,18 @@ describe("agent storage", () => {
 
   it("resolves a pasted list by id, customer code, email and exact name — never guessing", async () => {
     const seen = { mkSyncedAt: new Date(), lastSeenInMk: new Date() };
-    await MkCustomer.create([
-      { ...seen, partnerMkId: "100", name: "Recharge d.o.o.", countCode: "257/2025", emails: ["Info@Recharge.si"], address: {} },
+    for (const c of [
+      { ...seen, partnerMkId: "100", name: "Recharge d.o.o.", countCode: "257/2025", emails: ["Info@Recharge.example.com"], address: {} },
       { ...seen, partnerMkId: "101", name: "Surf Shop", countCode: "300/2025", emails: ["a@surf.example"], address: {} },
       { ...seen, partnerMkId: "102", name: "Surf Shop", countCode: "301/2025", emails: ["b@surf.example"], address: {} },
       { ...seen, partnerMkId: "103", name: "Gone Ltd", countCode: "999/2020", emails: [], address: {}, stale: true },
-    ]);
-    const res = await resolveCustomerLines(["100", "257/2025", "info@recharge.si", "recharge D.O.O.", "Surf Shop", "999/2020", "nobody", " ", "100"]);
+    ]) await create(mkCustomers, c);
+    const res = await resolveCustomerLines(["100", "257/2025", "info@recharge.example.com", "recharge D.O.O.", "Surf Shop", "999/2020", "nobody", " ", "100"]);
     const by = Object.fromEntries(res.map((r) => [r.line, r]));
     expect(res).toHaveLength(7); // blanks and duplicates dropped
     expect(by["100"]).toMatchObject({ status: "matched", via: "id" });
     expect(by["257/2025"]).toMatchObject({ status: "matched", via: "code" });
-    expect(by["info@recharge.si"]).toMatchObject({ status: "matched", via: "email" });
+    expect(by["info@recharge.example.com"]).toMatchObject({ status: "matched", via: "email" });
     expect(by["recharge D.O.O."]).toMatchObject({ status: "matched", via: "name" });
     expect(by["Surf Shop"].status).toBe("ambiguous");
     expect(by["999/2020"].status).toBe("unmatched"); // stale directory rows are not offered
@@ -164,7 +164,7 @@ describe("agent storage", () => {
   it("one agent record per partner", async () => {
     await saveAgent({ partnerMkId: "a1", partnerName: "Agent", clients: [], actor: null });
     await saveAgent({ partnerMkId: "a1", partnerName: "Agent", clients: [], actor: null });
-    expect(await PortalAgent.countDocuments({ partnerMkId: "a1" })).toBe(1);
+    expect(await count(portalAgents, { partnerMkId: "a1" })).toBe(1);
   });
 });
 

@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { getPortalAccess, isAgentAccess, resolvePortalAccount } from "@/lib/portal";
-import { connectDB, PreorderCampaign, PreorderAccess } from "@/lib/preorder";
+import { getSql } from "@/lib/db";
+import { grantAccess } from "@/models/preorder-access";
+import { campaigns } from "@/models/preorder-campaign";
 import { upsertMkCustomer } from "@/lib/mk-customers";
 
 export const runtime = "nodejs";
@@ -19,32 +21,25 @@ export async function POST(request: Request) {
   const token = (body.token || "").trim();
   if (!token) return NextResponse.json({ error: "invalid" }, { status: 400 });
 
-  await connectDB();
-  const campaign = await PreorderCampaign.findOne({ shareToken: token }).exec();
+  const [row] = await getSql()`SELECT * FROM preorder_campaigns WHERE share_token = ${token} ORDER BY created_at, id LIMIT 1`;
+  const campaign = row ? campaigns.fromRow(row) : null;
   // A draft campaign isn't shareable yet; unknown token → invalid.
   if (!campaign || campaign.status === "draft") {
     return NextResponse.json({ error: "invalid" }, { status: 404 });
   }
 
   if (isAgentAccess(access) && !body.account) {
-    return NextResponse.json({ choose: true, campaignId: String(campaign._id), title: campaign.title, accounts: access.accounts });
+    return NextResponse.json({ choose: true, campaignId: campaign._id, title: campaign.title, accounts: access.accounts });
   }
   const resolved = await resolvePortalAccount(body.account, access);
   if (!resolved) return NextResponse.json({ error: "no-account" }, { status: 403 });
   const { partner } = resolved;
 
   // Grant access (idempotent — re-opening the link just refreshes the partner label).
-  await PreorderAccess.updateOne(
-    { campaignId: campaign._id, partnerMkId: partner.mkId },
-    {
-      $setOnInsert: { grantedAt: new Date() },
-      $set: { partnerName: partner.name, partnerEmail: partner.emails?.[0] },
-    },
-    { upsert: true },
-  ).exec();
+  await grantAccess(campaign._id, { mkId: partner.mkId, name: partner.name, email: partner.emails?.[0] });
 
   // Keep the customer directory warm (country for the markets view).
   void upsertMkCustomer(partner).catch(() => undefined);
 
-  return NextResponse.json({ campaignId: String(campaign._id), title: campaign.title, account: resolved.account });
+  return NextResponse.json({ campaignId: campaign._id, title: campaign.title, account: resolved.account });
 }

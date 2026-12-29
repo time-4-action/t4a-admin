@@ -11,9 +11,11 @@
 // admin in the customer drawer; everyone else is placed on their country's centroid
 // client-side. `countryIso` is resolved from MK's localized country NAME
 // (lib/countries.ts); `countryIsoManual` lets an admin fix an unresolvable one.
-import mongoose, { Schema, Document, Model } from "mongoose";
+import { boolean, date, list, number, record, text } from "@/lib/schema";
+import { defineTable } from "@/lib/table";
 
-export interface IMkCustomer extends Document {
+export interface IMkCustomer {
+  _id: string;
   partnerMkId: string;
   countCode?: string | null;
   name: string;
@@ -35,56 +37,36 @@ export interface IMkCustomer extends Document {
   updatedAt: Date;
 }
 
-const MkCustomerSchema = new Schema<IMkCustomer>(
+const orNull = { default: null };
+const need = { required: true };
+
+export const mkCustomers = defineTable<IMkCustomer>(
+  "mk_customers",
   {
-    partnerMkId: { type: String, required: true, unique: true },
-    countCode: { type: String, default: null },
-    name: { type: String, required: true },
-    emails: { type: [String], default: [] },
-    phone: { type: String, default: null },
-    taxId: { type: String, default: null },
-    businessEntity: { type: Boolean, default: null },
-    foreignCountry: { type: Boolean, default: null },
-    address: {
-      street: { type: String, default: null },
-      postNumber: { type: String, default: null },
-      city: { type: String, default: null },
-      countryRaw: { type: String, default: null },
-    },
-    countryIso: { type: String, default: null },
-    countrySource: { type: String, default: null },
-    countryResolverVersion: { type: Number, default: null },
-    countryIsoManual: { type: String, default: null },
-    manualGeo: {
-      type: new Schema(
-        {
-          lat: { type: Number, required: true },
-          lng: { type: Number, required: true },
-          setBy: { type: String, default: null },
-          setAt: { type: Date, required: true },
-        },
-        { _id: false },
-      ),
-      default: null,
-    },
-    mkSyncedAt: { type: Date, required: true },
-    lastSeenInMk: { type: Date, required: true },
-    stale: { type: Boolean, default: false },
+    partnerMkId: text(need),
+    countCode: text(orNull),
+    name: text(need),
+    emails: list(text()),
+    phone: text(orNull),
+    taxId: text(orNull),
+    businessEntity: boolean(orNull),
+    foreignCountry: boolean(orNull),
+    address: record({ street: text(orNull), postNumber: text(orNull), city: text(orNull), countryRaw: text(orNull) }),
+    countryIso: text(orNull),
+    countrySource: text(orNull),
+    countryResolverVersion: number(orNull),
+    countryIsoManual: text(orNull),
+    manualGeo: record({ lat: number(need), lng: number(need), setBy: text(orNull), setAt: date(need) }, { default: null }),
+    mkSyncedAt: date(need),
+    lastSeenInMk: date(need),
+    stale: boolean({ default: false }),
   },
-  { timestamps: true },
+  { address: "jsonb", manualGeo: "jsonb" },
 );
 
-MkCustomerSchema.index({ countryIso: 1 });
-MkCustomerSchema.index({ countryIsoManual: 1 });
-MkCustomerSchema.index({ stale: 1 });
-MkCustomerSchema.index({ name: 1 });
-MkCustomerSchema.index({ name: "text", emails: "text", "address.city": "text", countCode: "text" });
-
-export const MkCustomer: Model<IMkCustomer> =
-  mongoose.models.MkCustomer ?? mongoose.model<IMkCustomer>("MkCustomer", MkCustomerSchema);
-
-// Singleton status document for the full directory sync (_id "mk-customers").
-export interface IMkCustomerSyncState extends Document<string> {
+// One row (id "mk-customers"): the state of the last full sync.
+export interface IMkCustomerSyncState {
+  _id: string;
   running: boolean;
   startedAt?: Date | null;
   finishedAt?: Date | null;
@@ -93,21 +75,17 @@ export interface IMkCustomerSyncState extends Document<string> {
   error?: string | null;
 }
 
-const MkCustomerSyncStateSchema = new Schema<IMkCustomerSyncState>(
+export const mkCustomerSyncState = defineTable<IMkCustomerSyncState>(
+  "mk_customer_sync_state",
   {
-    _id: { type: String, required: true },
-    running: { type: Boolean, default: false },
-    startedAt: { type: Date, default: null },
-    finishedAt: { type: Date, default: null },
-    ok: { type: Boolean, default: null },
-    count: { type: Number, default: 0 },
-    error: { type: String, default: null },
+    running: boolean({ default: false }),
+    startedAt: date(orNull),
+    finishedAt: date(orNull),
+    ok: boolean(orNull),
+    count: number({ default: 0 }),
+    error: text(orNull),
   },
-  { timestamps: true },
+  {},
 );
 
 export const MK_CUSTOMER_SYNC_ID = "mk-customers";
-
-export const MkCustomerSyncState: Model<IMkCustomerSyncState> =
-  mongoose.models.MkCustomerSyncState ??
-  mongoose.model<IMkCustomerSyncState>("MkCustomerSyncState", MkCustomerSyncStateSchema);

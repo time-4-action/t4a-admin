@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
-import { connectDB } from "@/lib/mongodb";
-import { BuilderPreset, type IBuilderPreset } from "@/models/builder-preset";
+import { getSql } from "@/lib/db";
+import { builderPresets } from "@/models/builder-preset";
 import { VALID_BUILDERS, sessionActor, summaryView } from "./helpers";
 
 export const runtime = "nodejs";
@@ -13,14 +13,10 @@ export async function GET(request: Request) {
   if (!actor) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const builder = new URL(request.url).searchParams.get("builder") || undefined;
-  const query: Record<string, unknown> = {};
-  if (builder) query.builder = builder;
 
-  await connectDB();
-  const docs = (await BuilderPreset.find(query)
-    .sort({ updatedAt: -1 })
-    .exec()) as IBuilderPreset[];
-  return NextResponse.json({ presets: docs.map(summaryView) });
+  const sql = getSql();
+  const rows = await sql`SELECT * FROM builder_presets WHERE ${builder ? sql`builder = ${builder}` : sql`true`} ORDER BY updated_at DESC, id DESC`;
+  return NextResponse.json({ presets: rows.map((r) => summaryView(builderPresets.fromRow(r))) });
 }
 
 // POST /api/builder/presets — save the current build under a name.
@@ -44,8 +40,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Version name is required" }, { status: 400 });
   if (body.config == null) return NextResponse.json({ error: "Config is required" }, { status: 400 });
 
-  await connectDB();
-  const doc = await BuilderPreset.create({
+  const doc = await builderPresets.insert({
     userId: actor.id,
     userEmail: actor.email || null,
     userName: actor.name || null,

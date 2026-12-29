@@ -1,7 +1,7 @@
 import { agentError, agentJson, agentWriteRoute, type AgentActor } from "@/lib/agent-api";
 import { getAgentSubmission } from "@/lib/agent-preorders";
 import { patchSubmission, publishSubmission, registerSubmissionOrder } from "@/lib/preorder-admin";
-import { connectDB, PreorderSubmission, toObjectId } from "@/lib/preorder";
+import { findSubmission } from "@/lib/preorder";
 import type { SubmitActor } from "@/lib/preorder-mk";
 
 export const runtime = "nodejs";
@@ -56,9 +56,7 @@ export const POST = agentWriteRoute<Ctx>(async (w, { params }) => {
   }
   if (details.length) return agentError("invalid request", 400, details);
 
-  if (!toObjectId(id)) return agentError("submission not found", 404);
-  await connectDB();
-  const doc = await PreorderSubmission.findById(id).exec();
+  const doc = await findSubmission(id);
   if (!doc) return agentError("submission not found", 404);
   const actor = submitActor(w.actor);
 

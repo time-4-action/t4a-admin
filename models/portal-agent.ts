@@ -5,7 +5,8 @@
 // assigned CLIENT partners. Keyed by the agent's own partner id, so the identity
 // stays "session email → Metakocka partner" and an admin "viewing as" that partner
 // sees exactly the agent view. A client may be assigned to several agents.
-import mongoose, { Schema, Model } from "mongoose";
+import { date, list, record, text } from "@/lib/schema";
+import { defineTable } from "@/lib/table";
 
 export interface IPortalAgentClient {
   partnerMkId: string;
@@ -15,6 +16,7 @@ export interface IPortalAgentClient {
 }
 
 export interface IPortalAgent {
+  _id: string;
   partnerMkId: string;
   partnerName: string;
   clients: IPortalAgentClient[];
@@ -25,30 +27,22 @@ export interface IPortalAgent {
   updatedAt: Date;
 }
 
-const ClientSchema = new Schema<IPortalAgentClient>(
+export const portalAgents = defineTable<IPortalAgent>(
+  "portal_agents",
   {
-    partnerMkId: { type: String, required: true },
-    partnerName: { type: String, required: true },
-    addedAt: { type: Date, default: Date.now },
-    addedBy: { type: String, default: null },
+    partnerMkId: text({ required: true }),
+    partnerName: text({ required: true }),
+    clients: list(
+      record({
+        partnerMkId: text({ required: true }),
+        partnerName: text({ required: true }),
+        addedAt: date({ default: () => new Date() }),
+        addedBy: text({ default: null }),
+      }),
+    ),
+    note: text({ default: null }),
+    createdBy: text({ default: null }),
+    updatedBy: text({ default: null }),
   },
-  { _id: false },
+  { clients: "jsonb" },
 );
-
-const PortalAgentSchema = new Schema<IPortalAgent>(
-  {
-    partnerMkId: { type: String, required: true, unique: true },
-    partnerName: { type: String, required: true },
-    clients: { type: [ClientSchema], default: [] },
-    note: { type: String, default: null },
-    createdBy: { type: String, default: null },
-    updatedBy: { type: String, default: null },
-  },
-  { timestamps: true },
-);
-
-// "Which agents serve this customer" (the Customers list badges).
-PortalAgentSchema.index({ "clients.partnerMkId": 1 });
-
-export const PortalAgent: Model<IPortalAgent> =
-  mongoose.models.PortalAgent ?? mongoose.model<IPortalAgent>("PortalAgent", PortalAgentSchema);

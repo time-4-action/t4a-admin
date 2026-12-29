@@ -1,4 +1,5 @@
 "use client";
+import { ChatUnavailableNotice } from "@/components/chat-unavailable";
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
@@ -44,6 +45,7 @@ function PieTooltip({ active, payload }: any) {
 
 export default function DashboardPage() {
   const [stats, setStats] = useState<any>(null);
+  const [unavailable, setUnavailable] = useState(false);
   const { currency, fmt } = useCurrency();
   const router = useRouter();
 
@@ -61,8 +63,24 @@ export default function DashboardPage() {
       : `$${v.toFixed(2)}`;
 
   useEffect(() => {
-    fetch("/api/admin/stats").then((r) => r.json()).then(setStats);
+    fetch("/api/admin/stats").then(async (r) => {
+      if (r.status === 503) setUnavailable(true);
+      else setStats(await r.json());
+    });
   }, []);
+
+  if (unavailable) {
+    return (
+      <div className="flex flex-col h-full">
+        <header className="h-14 border-b border-border flex items-center px-4 md:px-8 shrink-0">
+          <h1 className="font-display text-lg font-medium tracking-tight text-foreground">AI Dashboard</h1>
+        </header>
+        <div className="p-4 md:p-8 max-w-5xl">
+          <ChatUnavailableNotice />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex flex-col h-full">

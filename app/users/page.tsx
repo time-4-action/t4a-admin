@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Button } from "@/components/ui/button";
+import { ChatUnavailableNotice } from "@/components/chat-unavailable";
 import { Input } from "@/components/ui/input";
 import LimitDialog from "@/components/limit-dialog";
 import RoleDialog from "@/components/role-dialog";
@@ -42,6 +43,7 @@ type AiFilter = "all" | "ai" | "no-ai";
 export default function UsersPage() {
   const [users, setUsers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [chatUnavailable, setChatUnavailable] = useState(false);
   const [allRoles, setAllRoles] = useState<Role[]>([]);
   const [search, setSearch] = useState("");
   const [aiFilter, setAiFilter] = useState<AiFilter>("all");
@@ -54,7 +56,10 @@ const [aiConfirmTarget, setAiConfirmTarget] = useState<any>(null);
   const { fmt, fmtLimit } = useCurrency();
 
   function reload() {
-    fetch("/api/admin/users").then((r) => r.json()).then((data) => {
+    fetch("/api/admin/users").then((r) => {
+      setChatUnavailable(r.headers.get("x-chat-data") === "unavailable");
+      return r.json();
+    }).then((data) => {
       if (Array.isArray(data)) setUsers(data);
       setLoading(false);
     });
@@ -165,6 +170,11 @@ async function toggleAiAccess(user: any) {
           </div>
         </div>
       </header>
+      {chatUnavailable && (
+        <div className="px-4 md:px-8 pt-4">
+          <ChatUnavailableNotice />
+        </div>
+      )}
 
       <div className="flex-1 overflow-y-auto p-4 md:p-8">
         <div className="bg-background border border-border rounded-xl overflow-hidden overflow-x-auto">

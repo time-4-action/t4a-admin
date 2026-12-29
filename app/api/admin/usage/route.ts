@@ -1,47 +1,23 @@
-import { connectDB } from "@/lib/mongodb";
-import { UserUsage } from "@/models/user-usage";
+import { CHAT_UNAVAILABLE, chatOrNull, listUsage } from "@/lib/chat-db";
 import { listAllUsers } from "@/lib/auth0-mgmt";
 import { getDevUserIds } from "@/lib/dev-users";
 import { NextResponse } from "next/server";
 
 export async function GET() {
   try {
-    await connectDB();
-
-    const [docs, auth0Users, devUserIds] = await Promise.all([
-      UserUsage.find({}).lean(),
+    const [usage, auth0Users, devUserIds] = await Promise.all([
+      chatOrNull(listUsage()),
       listAllUsers(),
       getDevUserIds(),
     ]);
+    if (!usage) return NextResponse.json(CHAT_UNAVAILABLE, { status: 503 });
 
     const emailMap = Object.fromEntries(auth0Users.map((u: any) => [u.user_id, u.email]));
-
-    type UsageRow = {
-      userId: string; email: string; modelId: string;
-      inputTokens: number; outputTokens: number; cacheReadTokens: number;
-      cacheCreationTokens: number; conversationCount: number; totalCostUsd: number;
-    };
-
-    // Build rows, skipping dev users entirely
-    const rows: UsageRow[] = [];
-
-    for (const d of docs) {
-      if (devUserIds.has(d.userId)) continue;
-      rows.push({
-        userId:               d.userId,
-        email:                emailMap[d.userId] ?? d.userId,
-        modelId:              d.modelId,
-        inputTokens:          d.inputTokens,
-        outputTokens:         d.outputTokens,
-        cacheReadTokens:      d.cacheReadTokens,
-        cacheCreationTokens:  d.cacheCreationTokens,
-        conversationCount:    d.conversationCount,
-        totalCostUsd:         d.totalCostUsd,
-      });
-    }
-
-    // sort by cost desc
-    rows.sort((a, b) => b.totalCostUsd - a.totalCostUsd);
+    const rows = usage
+      .filter((d) => !devUserIds.has(d.userId))
+      .map((d) => ({ ...d, email: emailMap[d.userId] ?? d.userId }))
+      // sort by cost desc
+      .sort((a, b) => b.totalCostUsd - a.totalCostUsd);
 
     return NextResponse.json(rows);
   } catch (err) {

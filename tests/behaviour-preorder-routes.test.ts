@@ -22,7 +22,7 @@ vi.mock("@/lib/metakocka", async (importOriginal) => ({
 }));
 
 import { NextRequest } from "next/server";
-import { startMongo, stopMongo, clearMongo } from "./helpers/mongo";
+import { startDb, stopDb, clearDb } from "./helpers/db";
 import { seedAccess, seedCampaign, seedCustomer, seedSubmission } from "./helpers/seed";
 import { baseCampaign } from "./helpers/fixtures";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
@@ -54,10 +54,10 @@ const patch = async (id: string, body: unknown) => json(await campaign.PATCH(pos
 const read = async (id: string) => (await json(await campaign.GET(at(), ctx(id)))).body.campaign;
 const tick = () => new Promise((r) => setTimeout(r, 5));
 
-beforeAll(startMongo);
-afterAll(stopMongo);
+beforeAll(startDb);
+afterAll(stopDb);
 beforeEach(async () => {
-  await clearMongo();
+  await clearDb();
   invalidateAuth0Cache();
   h.email = "shop@example.com";
   h.scope = undefined;

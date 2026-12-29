@@ -1,18 +1,10 @@
 import { NextResponse } from "next/server";
-import {
-  connectDB,
-  PreorderCampaign,
-  PreorderSubmission,
-  PreorderAccess,
-  toCampaignView,
-  toSubmissionSummary,
-  toAccessSummary,
-  toObjectId,
-} from "@/lib/preorder";
+import { getSql } from "@/lib/db";
+import { findCampaign, toAccessSummary, toCampaignView, toId, toSubmissionSummary } from "@/lib/preorder";
 import { getMkCustomersByIds, effectiveCountryIso } from "@/lib/mk-customers";
 import { computeConfirmedTotals, type LineStatus } from "@/types/preorder";
-import type { IPreorderSubmission } from "@/models/preorder-submission";
-import type { IPreorderAccess } from "@/models/preorder-access";
+import { submissions as submissionTable } from "@/models/preorder-submission";
+import { accessGrants } from "@/models/preorder-access";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -25,14 +17,14 @@ type RouteParams = { params: Promise<{ id: string }> };
 // snapshot or the customer directory.
 export async function GET(_req: Request, { params }: RouteParams) {
   const { id } = await params;
-  const oid = toObjectId(id);
-  if (!oid) return NextResponse.json({ submissions: [], unlocked: [] });
-  await connectDB();
+  const campaignId = toId(id);
+  if (!campaignId) return NextResponse.json({ submissions: [], unlocked: [] });
 
+  const sql = getSql();
   const [campaignDoc, docs, grants] = await Promise.all([
-    PreorderCampaign.findById(oid).exec(),
-    PreorderSubmission.find({ campaignId: oid }).sort({ updatedAt: -1 }).exec() as Promise<IPreorderSubmission[]>,
-    PreorderAccess.find({ campaignId: oid }).sort({ grantedAt: -1 }).exec() as Promise<IPreorderAccess[]>,
+    findCampaign(campaignId),
+    sql`SELECT * FROM preorder_submissions WHERE campaign_id = ${campaignId} ORDER BY updated_at DESC, id DESC`.then((r) => r.map(submissionTable.fromRow)),
+    sql`SELECT * FROM preorder_access WHERE campaign_id = ${campaignId} ORDER BY granted_at DESC NULLS LAST, id DESC`.then((r) => r.map(accessGrants.fromRow)),
   ]);
 
   const view = campaignDoc ? toCampaignView(campaignDoc) : null;

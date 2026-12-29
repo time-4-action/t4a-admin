@@ -19,19 +19,21 @@ export default function LimitDialog({
   const [limitValue, setLimitValue] = useState<string>(initialDisplay);
   const [period, setPeriod] = useState<string>(user.limit?.period ?? "monthly");
   const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState(false);
 
   const symbol = currency === "EUR" ? "€" : "$";
 
   async function save() {
     setSaving(true);
     const limitUsd = toUsd(parseFloat(limitValue));
-    await fetch(`/api/admin/users/${user.id}/limit`, {
+    const res = await fetch(`/api/admin/users/${user.id}/limit`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ limitUsd, period }),
     });
     setSaving(false);
-    onSaved();
+    setFailed(!res.ok);
+    if (res.ok) onSaved();
   }
 
   return (
@@ -71,6 +73,7 @@ export default function LimitDialog({
             </Select>
           </div>
         </div>
+        {failed && <p role="alert" className="text-sm text-destructive">The limit was not saved. Try again in a few minutes.</p>}
         <DialogFooter>
           <Button variant="outline" onClick={onClose}>Cancel</Button>
           <Button onClick={save} disabled={saving || !limitValue}>

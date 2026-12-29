@@ -11,8 +11,7 @@ import "server-only";
 // exactly what the generated snippet shows. Notes, version history and editor
 // identities are not exposed.
 
-import { connectDB } from "@/lib/mongodb";
-import { BuilderPreset } from "@/models/builder-preset";
+import { getSql } from "@/lib/db";
 import { normalizeRadarConfig, normalizeRangeBarsConfig, isBuilderId } from "@/app/builder/generators";
 import type { Paging } from "@/lib/agent-api";
 
@@ -84,35 +83,29 @@ export function presetRatings(builder: string, name: string, config: unknown): R
   return null; // layout and unknown builders
 }
 
-type PresetLean = { _id: unknown; builder: string; name: string; config: unknown; versionLabel?: string | null; createdAt?: Date; updatedAt?: Date };
+type PresetRow = { id: string; builder: string; name: string; config: unknown; versionLabel: string | null; createdAt: Date; updatedAt: Date };
 
 export async function listAgentBuilderPresets(query: { builder?: string | null }, paging: Paging) {
-  await connectDB();
-  const filter: Record<string, unknown> = {};
-  if (query.builder) {
-    if (!isBuilderId(query.builder)) return { total: 0, items: [] };
-    filter.builder = query.builder;
-  }
-  const [docs, total] = await Promise.all([
-    BuilderPreset.find(filter, { builder: 1, name: 1, config: 1, versionLabel: 1, createdAt: 1, updatedAt: 1 })
-      .sort({ updatedAt: -1 })
-      .skip(paging.skip)
-      .limit(paging.limit)
-      .lean<PresetLean[]>()
-      .exec(),
-    BuilderPreset.countDocuments(filter).exec(),
+  if (query.builder && !isBuilderId(query.builder)) return { total: 0, items: [] };
+  const sql = getSql();
+  const filter = query.builder ? sql`builder = ${query.builder}` : sql`true`;
+  const [docs, [{ total }]] = await Promise.all([
+    sql<PresetRow[]>`
+      SELECT id, builder, name, config, version_label, created_at, updated_at FROM builder_presets
+      WHERE ${filter} ORDER BY updated_at DESC, id DESC LIMIT ${paging.limit} OFFSET ${paging.skip}`,
+    sql<{ total: number }[]>`SELECT count(*)::int AS total FROM builder_presets WHERE ${filter}`,
   ]);
   return {
     total,
     items: docs.map((d) => ({
-      id: String(d._id),
+      id: d.id,
       builder: d.builder,
       name: d.name,
-      versionLabel: d.versionLabel ?? null,
+      versionLabel: d.versionLabel,
       config: d.config,
       ratings: presetRatings(d.builder, d.name, d.config),
-      createdAt: d.createdAt ? new Date(d.createdAt).toISOString() : null,
-      updatedAt: d.updatedAt ? new Date(d.updatedAt).toISOString() : null,
+      createdAt: d.createdAt.toISOString(),
+      updatedAt: d.updatedAt.toISOString(),
     })),
   };
 }
