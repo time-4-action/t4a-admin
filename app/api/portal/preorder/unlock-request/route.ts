@@ -3,7 +3,7 @@ import { resolvePortalAccount } from "@/lib/portal";
 import {
   connectDB,
   PreorderSubmission,
-  toSubmissionView,
+  toPortalSubmissionView,
   toObjectId,
 } from "@/lib/preorder";
 
@@ -39,5 +39,5 @@ export async function POST(request: Request) {
   doc.unlockRequestedAt = new Date();
   await doc.save();
 
-  return NextResponse.json({ submission: toSubmissionView(doc) });
+  return NextResponse.json({ submission: toPortalSubmissionView(doc) });
 }

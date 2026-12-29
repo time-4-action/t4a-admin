@@ -210,7 +210,7 @@ export const BRIDGE_ROUTES: BridgeRoute[] = [
   } },
   { pattern: "/api/admin/roles", mod: r36 as unknown as BridgeRoute["mod"], header: "", methods: {
     GET: "",
-    POST: "",
+    POST: "Create a role. A name that opens an admin section is a super admin's to use.",
   } },
   { pattern: "/api/admin/stats", mod: r37 as unknown as BridgeRoute["mod"], header: "", methods: {
     GET: "",
@@ -219,25 +219,25 @@ export const BRIDGE_ROUTES: BridgeRoute[] = [
     GET: "",
   } },
   { pattern: "/api/admin/users/[id]/conversations", mod: r39 as unknown as BridgeRoute["mod"], header: "", methods: {
-    GET: "",
+    GET: "What a person wrote to the AI. Only the user page (Users section) shows it.",
   } },
   { pattern: "/api/admin/users/[id]/limit", mod: r40 as unknown as BridgeRoute["mod"], header: "", methods: {
     PUT: "",
   } },
   { pattern: "/api/admin/users/[id]/roles", mod: r41 as unknown as BridgeRoute["mod"], header: "", methods: {
     GET: "",
-    PATCH: "",
+    PATCH: "Give and take roles: { assign?: [roleId], remove?: [roleId] }. Needs the Access section;\nadmin roles, and giving oneself a role, need a super admin.",
   } },
   { pattern: "/api/admin/users/[id]", mod: r42 as unknown as BridgeRoute["mod"], header: "", methods: {
-    PATCH: "",
-    DELETE: "",
+    PATCH: "Change a user: { name?, email?, picture? }, and for a super admin also { password?,\nblocked? }. The email of someone with an admin role is a super admin's to change.",
+    DELETE: "Delete a user, with { purge: true } their AI usage, limit and conversations too.\nSomeone with an admin role can only be deleted by a super admin.",
   } },
   { pattern: "/api/admin/users/[id]/send-password-reset", mod: r43 as unknown as BridgeRoute["mod"], header: "", methods: {
-    POST: "",
+    POST: "Auth0 emails the user a link to set a new password, always to the address on record.",
   } },
   { pattern: "/api/admin/users", mod: r44 as unknown as BridgeRoute["mod"], header: "", methods: {
-    GET: "",
-    POST: "",
+    GET: "The user list. The Users section gets everything; Assign Access only who the people are\nand which roles they hold.",
+    POST: "Create a user: { name, username, email, password }.",
   } },
   { pattern: "/api/automation/[type]/run", mod: r45 as unknown as BridgeRoute["mod"], header: "", methods: {
     POST: "POST — trigger a sync now. The service responds 202 (started) or 409 (already running).\n`?dryRun=true` is forwarded to the service (customer + pricelist syncs) to preview\nwithout writing.",
@@ -296,7 +296,7 @@ export const BRIDGE_ROUTES: BridgeRoute[] = [
     POST: "\"Run now\" for the PNV catalogue refresh — triggers the full pipeline (PNV → AI → Shopify),\nidentical to the cron. Returns 202 (started) or 409 (a run is already in progress).",
   } },
   { pattern: "/api/warranty/assignees", mod: r62 as unknown as BridgeRoute["mod"], header: "", methods: {
-    GET: "Lives under /api/warranty/* so it is gated to the \"warranty\" section\n(lib/access.ts ROUTE_RULES). A warranty-admin is NOT an access-admin, so this\nmust NOT live under /api/admin/roles/* or they would be 403'd.",
+    GET: "Lives under /api/warranty/* so it is gated to the \"warranty\" section\n(lib/access.ts ACCESS_RULES). A warranty-admin is NOT an access-admin, so this\nmust NOT live under /api/admin/roles/* or they would be 403'd.",
   } },
   { pattern: "/api/warranty/audit", mod: r63 as unknown as BridgeRoute["mod"], header: "", methods: {
     GET: "GET /api/warranty/audit?entityType=claim|settings&entityId=<id>\nProxies to the warranty service's audit endpoints — the service owns the\nhistory. Lives under /api/warranty/* so warranty-admins (not only\nsuper-admins) can read it.",

@@ -233,6 +233,7 @@ export default function AssignAccessPage() {
   // Save state
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [saveError, setSaveError] = useState("");
 
   // Confirmation dialog
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -366,22 +367,31 @@ export default function AssignAccessPage() {
 
   async function doSave() {
     setSaving(true);
+    setSaveError("");
     setConfirmOpen(false);
+    const errors: string[] = [];
     await Promise.all([...selectedIds].map(async (uid) => {
       const cur = rolesMap.get(uid) ?? [];
       const orig = origMap.get(uid) ?? [];
       const assign = cur.filter(r => !orig.includes(r));
       const remove = orig.filter(r => !cur.includes(r));
       if (!assign.length && !remove.length) return;
-      await fetch(`/api/admin/users/${encodeURIComponent(uid)}/roles`, {
+      const res = await fetch(`/api/admin/users/${encodeURIComponent(uid)}/roles`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ assign, remove }),
       });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        const who = users.find(u => u.id === uid);
+        errors.push(`${who?.name || who?.email || uid}: ${data.error ?? "not saved"}`);
+        return;
+      }
       setOrigMap(p => new Map(p).set(uid, cur));
     }));
     setSaving(false);
-    setSaved(true);
+    setSaveError(errors.join(" "));
+    setSaved(errors.length === 0);
   }
 
   // ── Derived ────────────────────────────────────────────────────────────────
@@ -563,6 +573,7 @@ export default function AssignAccessPage() {
                   {saving ? <><Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />Saving…</> : "Save Changes"}
                 </Button>
                 {saved && <span className="text-xs text-muted-foreground font-medium">Saved</span>}
+                {saveError && <span role="alert" className="text-xs text-destructive">{saveError}</span>}
               </div>
             </div>
 
@@ -620,6 +631,7 @@ export default function AssignAccessPage() {
                   {saving ? <><Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />Saving…</> : "Save Changes"}
                 </Button>
                 {saved && <span className="text-xs text-muted-foreground font-medium">Saved</span>}
+                {saveError && <span role="alert" className="text-xs text-destructive">{saveError}</span>}
               </div>
             </div>
           )}

@@ -1,9 +1,12 @@
 import { getMgmtClient } from "@/lib/mgmt";
+import { refuse, requireSection, roleChangeRefused } from "@/lib/route-guard";
 import { NextRequest, NextResponse } from "next/server";
 
 type Params = { params: Promise<{ id: string }> };
 
 export async function GET(_: NextRequest, { params }: Params) {
+  const caller = await requireSection("access");
+  if (caller instanceof NextResponse) return caller;
   try {
     const { id } = await params;
     const mgmt = getMgmtClient();
@@ -21,6 +24,8 @@ export async function GET(_: NextRequest, { params }: Params) {
 }
 
 export async function POST(req: NextRequest, { params }: Params) {
+  const caller = await requireSection("access");
+  if (caller instanceof NextResponse) return caller;
   try {
     const { id } = await params;
     const { permissions } = await req.json();
@@ -28,6 +33,9 @@ export async function POST(req: NextRequest, { params }: Params) {
       return NextResponse.json({ error: "permissions array required" }, { status: 400 });
     }
     const mgmt = getMgmtClient();
+    const role = await mgmt.roles.get(decodeURIComponent(id));
+    const refused = roleChangeRefused(caller, (role as any).name ?? "");
+    if (refused) return refuse(refused);
     await (mgmt.roles.permissions as any).add(decodeURIComponent(id), { permissions });
     return NextResponse.json({ ok: true });
   } catch (err: any) {
@@ -36,6 +44,8 @@ export async function POST(req: NextRequest, { params }: Params) {
 }
 
 export async function DELETE(req: NextRequest, { params }: Params) {
+  const caller = await requireSection("access");
+  if (caller instanceof NextResponse) return caller;
   try {
     const { id } = await params;
     const { permissions } = await req.json();
@@ -43,6 +53,9 @@ export async function DELETE(req: NextRequest, { params }: Params) {
       return NextResponse.json({ error: "permissions array required" }, { status: 400 });
     }
     const mgmt = getMgmtClient();
+    const role = await mgmt.roles.get(decodeURIComponent(id));
+    const refused = roleChangeRefused(caller, (role as any).name ?? "");
+    if (refused) return refuse(refused);
     await (mgmt.roles.permissions as any).delete(decodeURIComponent(id), { permissions });
     return NextResponse.json({ ok: true });
   } catch (err: any) {
