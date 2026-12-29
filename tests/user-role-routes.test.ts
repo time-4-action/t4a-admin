@@ -74,7 +74,7 @@ import { invalidateAuth0Cache } from "@/lib/auth0-cache";
 import * as bridge from "@/app/api/agent/admin/route";
 
 const role = (name: string) => `rol_${name.toLowerCase().replace(/\W+/g, "_")}`;
-const ROLES = ["admin", "user-admin", "access-admin", "ai-admin", "warranty-admin", "partners-admin", "automation-admin", "builder-admin", "documents-admin", "preorder-admin", "customers-admin", "AI User", "export", "dev"];
+const ROLES = ["admin", "user-admin", "access-admin", "ai-admin", "warranty-admin", "partners-admin", "automation-admin", "builder-admin", "documents-admin", "preorder-admin", "customers-admin", "agent-admin", "AI User", "export", "dev"];
 const SECTION_ONLY = ["warranty-admin", "partners-admin", "automation-admin", "builder-admin", "documents-admin", "preorder-admin", "customers-admin"];
 
 function person(id: string, ...roles: string[]) {
@@ -116,6 +116,7 @@ beforeEach(() => {
   person("boss", "admin");
   person("keeper", "warranty-admin");
   person("dev", "dev");
+  person("other-app", "agent-admin");
 });
 
 type Caller = (roles: string[], method: string, path: string, body?: unknown) => Promise<{ status: number; body: any }>;
@@ -287,6 +288,16 @@ describe.each([["browser", browser], ["agent bridge", agent]] as [string, Caller
       expect(changed()).toBe(0);
       expect((await call(["admin"], "PATCH", `${PLAIN}/roles`, { assign: [role("warranty-admin")] })).status).toBe(200);
       expect(changed()).toBe(1);
+    });
+
+    it("an admin role of another app is protected as well", async () => {
+      const other = `${U}/${encodeURIComponent("auth0|other-app")}`;
+      expect((await call(["user-admin"], "PATCH", other, { email: "new@example.com" })).status).toBe(403);
+      expect((await call(["user-admin"], "DELETE", other)).status).toBe(403);
+      for (const [method, path, body] of [["POST", R, { name: "agent-admin" }], ["PATCH", `${R}/${role("export")}`, { name: "Agent-Admin" }], ["DELETE", `${R}/${role("agent-admin")}`]] as const) {
+        expect((await call(["access-admin"], method, path, body)).status, `${method} ${path}`).toBe(403);
+      }
+      expect(changed()).toBe(0);
     });
 
     it("nobody gives themselves a role; giving one back is fine", async () => {
