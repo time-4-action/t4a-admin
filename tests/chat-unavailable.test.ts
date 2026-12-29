@@ -26,7 +26,7 @@ let empty = "";
 beforeAll(async () => {
   await startDb();
   empty = await createDatabase();
-  process.env.AGENT_API_KEY = "test-read-key";
+  process.env.AGENT_READ_TOKEN = "test-read-key";
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
 afterAll(async () => {
@@ -60,6 +60,7 @@ describe.each([
   it("the agent API answers 503, not zeros", async () => {
     const res = await agentUsage.GET(new Request("http://admin.test/x", { headers: { authorization: "Bearer test-read-key" } }), undefined as never);
     expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: "The chat app's data is not available right now." });
   });
 
   it("the user list still works, marked as without chat data", async () => {

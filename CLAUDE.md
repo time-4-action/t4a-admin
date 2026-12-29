@@ -11,7 +11,8 @@ npm run start    # Run the production build
 ```
 
 ```bash
-npm test             # vitest (preorder business logic; Mongo tests use mongodb-memory-server)
+npm test             # vitest (needs Postgres at TEST_DATABASE_URL, see README: Tests)
+npm run copy-from-mongo -- --dry-run   # the one-time copy of the old data (docs/deployment.md)
 npm run typecheck    # tsc --noEmit
 ```
 
@@ -30,7 +31,7 @@ request runs typecheck + tests + build; a push to `main` also builds the image
 in Actions and pushes it to GHCR (`ghcr.io/time-4-action/t4a-admin:<sha>` + `:latest`), rolls it out over SSH with a `/healthz` +
 `APP_VERSION` check and automatic rollback, then checks the public URL. The
 `.bat` scripts remain for manual builds. `/healthz` is public (excluded in the
-`middleware.ts` matcher) and must stay free of Mongo/Auth0.
+`middleware.ts` matcher) and must stay free of the database and Auth0.
 
 ## Git Workflow
 
@@ -74,24 +75,51 @@ Auth0 Management API client: `lib/mgmt.ts` (singleton `ManagementClient`, lazy-i
 All API routes merge data from two sources:
 
 - **Auth0 Management API** — user identities, roles, password resets (via `lib/mgmt.ts`).
-- **MongoDB** — AI usage and spend data, user spending limits, conversation counts (via `lib/mongodb.ts`).
+- **The chat app's Postgres** — AI usage and spend, spending limits, conversations (via `lib/chat-db.ts`, `CHAT_DATABASE_URL`).
 
-MongoDB connection is cached on `global._mongooseConn` to survive Next.js hot-reload.
+### Database (Postgres)
 
-### MongoDB Models (`models/`)
+The app's own data is in Postgres 18 (`DATABASE_URL`), with the `postgres` package and
+plain SQL, no ORM.
 
-| Model | Collection | Purpose |
+- `lib/db.ts` — the pool (cached on `globalThis` across hot reloads, max 10; the role
+  allows 30), the **migrations** (numbered, append-only: never edit one that has shipped)
+  and small helpers. `instrumentation.ts` runs `migrate()` before the server takes
+  requests; an advisory lock makes parallel starts safe.
+- `lib/schema.ts` — what a stored record looks like (types, defaults, required, enums,
+  ranges), applied on write **and** on read. Fields a schema does not name are dropped:
+  a new field needs a line there. "Absent" is kept apart from `null` where it means inherit.
+- `lib/table.ts` — `defineTable()`: row ↔ document, and `edit(doc, change)`.
+- `models/*` — one table each: its interface, fields and shared queries.
+
+Filtered, sorted and unique fields are real columns, nested parts are `jsonb` (builder
+configs `json`, which keeps the key order the builder compares). Ids are 24 hex characters.
+
+**Writing safely.** Several people edit one campaign, and the customer, an admin and the
+Metakocka registration write to one preorder. Never write back a whole record that was read
+earlier. Use either
+- `campaigns.edit` / `editCampaign`, `submissions.edit`, `builderPresets.edit`: lock the
+  row, refresh `doc`, run the synchronous `change`, write only the columns that changed; or
+- one targeted `UPDATE` with the expected state in its `WHERE` (`lib/preorder-mk.ts`,
+  `writeDraft` in `lib/preorder-submit.ts`).
+
+`tests/db-concurrency.test.ts` proves this; add a case for a new kind of write.
+
+| Model | Table | Purpose |
 |---|---|---|
-| `UserUsage` | `userusages` | Per-user, per-model token counts and cost. Unique index on `(userId, modelId)`. |
-| `UserLimit` | `userlimits` | Per-user spending cap with period (`daily/weekly/monthly/total`) and current spend. |
-| `Conversation` | `conversations` | One document per conversation; used only to count `convToday` on the dashboard. |
-| `BuilderPreset` | `builderpresets` | A saved Section Builder configuration, **shared** across everyone with builder access. `config` is the builder's own state blob (opaque to the server); carries creator/last-editor stamps, a `versionLabel`, a notes thread, and a capped version history. Index on `(builder, updatedAt)`. |
-| `PreorderCampaign` | `preordercampaigns` | One master order sheet (`tabs` → groups → rows) + embedded `markets[]`, `customerRules[]`, `priceBooks[]`, `vatOverrides[]`, invite `shareToken`. See the Preorder module. |
-| `PreorderSubmission` | `preordersubmissions` | One partner's preorder in a campaign (unique `(campaignId, partnerMkId, seq)`; `seq` 1 = first, more only when the campaign has `allowMultiplePreorders`): lines, totals, frozen `snapshot`, MK order reference `mkSalesOrder` + sync state `mkOrder`, publication flags, detached-order history. Indexes on `partnerMkId + mkOrder.state`, `mkSalesOrder.mkId`, `mkOrder.buyerOrder`. |
-| `PreorderAccess` | `preorderaccesses` | The invite grant (`(campaignId, partnerMkId)` unique) — the campaign access boundary. |
-| `MkCustomer` | `mkcustomers` | Directory of Metakocka partners (address, tax id, resolved country, manual country, stale flag) feeding Markets & Customers; `MkCustomerSyncState` (singleton) tracks the full sync. |
-| `PortalAgent` | `portalagents` | A portal **agent** (unique `partnerMkId` = the agent's own Metakocka partner) + the `clients[]` partners they may see and order for. See Portal agents in the B2B Customer Portal module. |
-| `VatSettings` | `vatsettings` | Singleton (`key: "vat"`): the global VAT rate per country + optional fallback rate, edited at `/preorder/vat-rates`. See Pricing & VAT in the Preorder module. |
+| `builderPresets` | `builder_presets` | A saved Section Builder configuration, **shared** across everyone with builder access. `config` is the builder's own state blob (opaque to the server); carries creator/last-editor stamps, a `versionLabel`, a notes thread, and a capped version history. |
+| `campaigns` | `preorder_campaigns` | One master order sheet (`tabs` → groups → rows) + `markets[]`, `customerRules[]`, `priceBooks[]`, `vatOverrides[]`, invite `shareToken`. See the Preorder module. |
+| `submissions` | `preorder_submissions` | One partner's preorder in a campaign (unique `(campaign_id, partner_mk_id, seq)`; `seq` 1 = first, more only when the campaign has `allowMultiplePreorders`): lines, totals, frozen `snapshot`, MK order reference `mkSalesOrder` + sync state `mkOrder`, publication flags, detached-order history. |
+| `accessGrants` | `preorder_access` | The invite grant (`(campaign_id, partner_mk_id)` unique) — the campaign access boundary. |
+| `mkCustomers` | `mk_customers` | Directory of Metakocka partners (address, tax id, resolved country, manual country, stale flag) feeding Markets & Customers; `mk_customer_sync_state` (one row) tracks the full sync. |
+| `portalAgents` | `portal_agents` | A portal **agent** (unique `partner_mk_id` = the agent's own Metakocka partner) + the `clients[]` partners they may see and order for. See Portal agents in the B2B Customer Portal module. |
+| `vatSettings` | `vat_settings` | One row (`key` = `vat`): the global VAT rate per country + optional fallback rate, edited at `/preorder/vat-rates`. See Pricing & VAT in the Preorder module. |
+
+**The chat app's tables** (`conversations`, `user_usage`, `user_limits`) are created and
+migrated by t4a-chat, never here. This app reads them, writes `user_limits` and deletes a
+user's rows on a purge. When `CHAT_DATABASE_URL` is unset or does not answer, the AI routes
+return 503 `chat-unavailable`, the pages show `ChatUnavailableNotice`, `GET /api/admin/users`
+still works (header `x-chat-data: unavailable`) and everything else is unaffected.
 
 ### Dev-User Filtering
 
@@ -375,8 +403,7 @@ button (with an unsaved-changes dot) that opens a proper save modal
 save as new, build name, a **required version name** ("what changed?"), and an
 optional team note. The "Saved builds" dropdown (`SavedPresets`) is browse/load
 only (plus rename + two-step delete) and deep-links load via
-`/builder/<id>?preset=<presetId>`. Presets live in MongoDB (`BuilderPreset`
-model) with creator/last-editor stamps, a **notes thread**, and a **capped
+`/builder/<id>?preset=<presetId>`. Presets live in Postgres (`builder_presets`) with creator/last-editor stamps, a **notes thread**, and a **capped
 version history** (`MAX_PRESET_VERSIONS = 30`): every config overwrite pushes
 the previous state (with its version name, editor, time) onto `versions`.
 Reverting snapshots the current state first, so reverts are revertible. Each
@@ -772,9 +799,8 @@ one read).
   `deadline`, `note`, `minOrderAmount`, `hiddenIds`, `exposedIds`, `tiersByTab`,
   `vatMode`, `vatRate`, `vatCompanies`).
   An **absent** key inherits; a present key overrides — `tiersByTab: [{tabId, tiers: []}]`
-  means "no ladder on this tab", `hiddenIds: []` "hide nothing". Mongoose schemas
-  default these to `undefined` on purpose; read layers through `marketView` /
-  `customerRuleView`, never `"key" in subdoc` (sub-documents report every path).
+  means "no ladder on this tab", `hiddenIds: []` "hide nothing". The schema in
+  `models/preorder-campaign.ts` gives these no default on purpose, so an absent key stays absent.
 - **Market** = the rule's manual `marketId` (a "pin"), else the **first market
   in `campaign.markets` order that matches** the partner — `marketMatches` in
   `types/preorder.ts`: the market's `countries` (if any) contain the partner's
@@ -922,14 +948,12 @@ priced on its own (own tier, own minimum order) and gets its own MK order (the
 `buyer_order` key is per submission id). The portal fill page takes
 `?submission=<id>` / `?new=1` (campaign GET answers `preorders[]` for the switcher
 and a "New preorder" button), the portal list shows one row per preorder, admin
-tables label `Preorder n`. `ensureSubmissionSlots()` (`lib/preorder.ts`, once per
-process before the first write) backfills `seq: 1` and drops the old
-`campaignId_1_partnerMkId_1` unique index on existing databases.
-Race safety without optimistic concurrency: each write is a single
-`findOneAndUpdate` whose filter includes `status: "draft"` — a new preorder
-upserts into the unique `(campaignId, partnerMkId, seq)` slot (a slot submitted
-by another tab makes the filter miss, the upsert hits the unique index (E11000)
-⇒ 409 `locked`), an existing draft is updated by `_id` (a miss ⇒ 409 `locked`). Submit stores the
+tables label `Preorder n`.
+Race safety without optimistic concurrency: each write is one
+statement that only touches a row with `status = 'draft'` (`writeDraft`) — a new
+preorder upserts into the unique `(campaign_id, partner_mk_id, seq)` slot (a slot
+submitted by another tab is not a draft, so nothing is written ⇒ 409 `locked`), an
+existing draft is updated by id (no row ⇒ 409 `locked`). Submit stores the
 **commercial snapshot** (`snapshot`: resolved lines with the used unit price,
 `rrp` + `partnerPrice`, the frozen per-line `unitNet/unitVat/unitGross` +
 `lineNet/lineVat/lineGross`, tiers, market, list, currency, sources — only
@@ -1067,8 +1091,8 @@ and exposes `registration: { state, canRetry }` + `published`.
   badge with **Override / Reset to inherited**; the inherited baseline is computed
   client-side with the same pure resolver (campaign without that layer).
 
-Tests: `npm test` (vitest; `server-only` is stubbed, Mongo tests use
-`mongodb-memory-server`) — pricing/VAT service (cents, splits, rate priority,
+Tests: `npm test` (vitest; `server-only` is stubbed, the integration
+tests run on a real Postgres) — pricing/VAT service (cents, splits, rate priority,
 line + order pricing), VAT settings, resolver precedence / assortment / pricing
 / tiers / pricing context, snapshot immutability incl. frozen VAT, countries,
 submit idempotency & race, B2B/B2C MK payloads, vat-missing / unpriced
@@ -1280,11 +1304,12 @@ AUTH0_CLIENT_SECRET
 AUTH0_MGMT_CLIENT_ID
 AUTH0_MGMT_CLIENT_SECRET
 AUTH0_DB_CONNECTION          # Auth0 database connection name for user creation
-MONGODB_URI
+DATABASE_URL                 # Postgres, this app's own database
 ```
 
 Optional:
 ```
+CHAT_DATABASE_URL            # t4a-chat's Postgres database: AI usage, conversations, limits. Unset = the AI pages say it is unavailable
 NEXT_PUBLIC_AI_ROLE_NAME     # Name of the AI-access role (default: "AI User")
 NEXT_PUBLIC_DEV_ROLE_NAME    # Name of the dev role to hide (default: "dev")
 NEXT_PUBLIC_WARRANTY_ADMIN_ROLE_NAME  # Role whose members are warranty assignees (default: "warranty-admin")

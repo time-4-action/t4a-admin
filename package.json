@@ -7,7 +7,9 @@
     "build": "next build",
     "start": "next start",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "build:copy": "esbuild scripts/copy-from-mongo/index.ts --bundle --platform=node --target=node20 --log-level=error --outfile=dist/copy-from-mongo.cjs",
+    "copy-from-mongo": "npm run -s build:copy && node dist/copy-from-mongo.cjs"
   },
   "dependencies": {
     "@auth0/nextjs-auth0": "^4.31.0",

@@ -4,8 +4,8 @@
 # without it this runs :latest. The server never builds; copy changes to this file by hand.
 #
 # Traefik (/srv/edge) routes admin.time-4-action.com and b2b.time-4-action.com (the B2B customer portal,
-# /portal) here, behind Cloudflare. MongoDB is t4a's shared one (/srv/mongo): MONGODB_URI in .env.local is
-# mongodb://admin:...@mongo:27017/t4a.
+# /portal) here, behind Cloudflare. Postgres is t4a's shared one (/srv/postgres), reached as postgres:5432 over
+# the `db` network: DATABASE_URL (this app's database) and CHAT_DATABASE_URL (t4a-chat's) in .env.local.
 services:
   t4a-admin:
     image: ${APP_IMAGE:-ghcr.io/time-4-action/t4a-admin:latest}
@@ -21,7 +21,7 @@ services:
     mem_limit: 1g
     networks:
       - edge
-      - mongo
+      - db
     labels:
       - traefik.enable=true
       - traefik.docker.network=edge
@@ -36,5 +36,5 @@ services:
 networks:
   edge:
     external: true
-  mongo:
+  db:
     external: true

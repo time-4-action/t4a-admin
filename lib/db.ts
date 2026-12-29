@@ -217,14 +217,17 @@ const MIGRATIONS: string[] = [
 // Bring the schema up to date. Safe when two processes boot at once: the second waits
 // for the lock and finds nothing left to do.
 export async function migrate(sql: postgres.Sql = getSql()): Promise<number> {
-  return (await sql.begin(async (tx) => {
-    await tx`SELECT pg_advisory_xact_lock(hashtext('t4a-admin-migrate'))`;
-    await tx`CREATE TABLE IF NOT EXISTS schema_migrations (version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`;
-    const [{ version }] = await tx<{ version: number }[]>`SELECT coalesce(max(version), 0)::int AS version FROM schema_migrations`;
-    for (let v = version; v < MIGRATIONS.length; v++) {
-      await tx.unsafe(MIGRATIONS[v]);
-      await tx`INSERT INTO schema_migrations (version) VALUES (${v + 1})`;
-    }
-    return MIGRATIONS.length - version;
-  })) as number;
+  return (await sql.begin(applyMigrations)) as number;
+}
+
+/** The migrations inside a transaction the caller holds; returns how many were applied. */
+export async function applyMigrations(tx: postgres.TransactionSql): Promise<number> {
+  await tx`SELECT pg_advisory_xact_lock(hashtext('t4a-admin-migrate'))`;
+  await tx`CREATE TABLE IF NOT EXISTS schema_migrations (version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`;
+  const [{ version }] = await tx<{ version: number }[]>`SELECT coalesce(max(version), 0)::int AS version FROM schema_migrations`;
+  for (let v = version; v < MIGRATIONS.length; v++) {
+    await tx.unsafe(MIGRATIONS[v]);
+    await tx`INSERT INTO schema_migrations (version) VALUES (${v + 1})`;
+  }
+  return MIGRATIONS.length - version;
 }

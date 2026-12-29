@@ -12,7 +12,7 @@ app stops doing without it. Env var details and module internals are in
 | Node.js | 20+ (CI and the Docker image use 20) | Running and building the app |
 | npm | 10+ | `npm install` / `npm ci` |
 | Docker | — | Local production build (`docker compose up --build`), production container |
-| MongoDB binary | downloaded by `mongodb-memory-server` on the first `npm test` | Integration tests only; no database needs to be running |
+| Postgres | 18 | Development and the integration tests (`TEST_DATABASE_URL`, see the README) |
 
 ## Required services
 
@@ -22,7 +22,8 @@ The app does not start (or nobody can log in) without these.
 |---|---|---|
 | **Auth0** — web application | `AUTH0_SECRET`, `AUTH0_DOMAIN`, `AUTH0_ISSUER_BASE_URL`, `AUTH0_CLIENT_ID`, `AUTH0_CLIENT_SECRET`, `AUTH0_BASE_URL` | Login and sessions for admins and portal customers (passwordless OTP). Roles come from the post-login Action claim `https://time-4-action.com/roles`. |
 | **Auth0** — Management API (machine-to-machine app) | `AUTH0_MGMT_CLIENT_ID`, `AUTH0_MGMT_CLIENT_SECRET`, `AUTH0_DB_CONNECTION` | Users, roles, permissions, password resets, role-member lookups (warranty assignees, partners, dev users) |
-| **MongoDB** | `MONGODB_URI` | AI usage and limits, conversations, builder presets, preorder campaigns / submissions / access, customer directory, portal agents, VAT settings |
+| **Postgres** — own database | `DATABASE_URL` | Builder presets, preorder campaigns / submissions / access, customer directory, portal agents, VAT settings |
+| **Postgres** — t4a-chat's database (optional) | `CHAT_DATABASE_URL` | AI usage, conversations (read, and deleted with a user) and spending limits (read and written) |
 
 ## Services per module
 
@@ -59,7 +60,7 @@ Nothing run in development may change production. The target setup:
 | Dependency | Production | Development |
 |---|---|---|
 | Auth0 | Production tenant | Dev tenant (`t4a-infra`: `npm run auth0:sync:prod-to-dev`) |
-| MongoDB | Production database | Dev database (`t4a-infra`: `npm run mongo:sync:prod-to-dev`) or a local container |
+| Postgres | Production databases | Dev databases or a local container |
 | Metakocka | `main.metakocka.si` | `devmainsi.metakocka.si` with its own company id + secret key |
 | Partner portal / product catalogue | `api.time-4-action.com` | Dev instance (local `npm run dev`, or a dev deployment) |
 | Warranty | Production service | Dev instance, or left empty |
