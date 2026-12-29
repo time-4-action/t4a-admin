@@ -17,7 +17,8 @@ import "server-only";
 // order MK committed while our response was lost is adopted, never duplicated. A
 // lookup that is inconclusive (MK unreachable) fails the attempt rather than creating
 // blind. A create that got no answer stays `pending` for REGISTRATION_STALE_MS: MK may
-// still be storing the order, and until then no lookup can tell. All Metakocka calls go through a small port so tests can inject a fake.
+// still be storing the order, and until then no lookup can tell. All Metakocka calls go
+// through a small port so tests can inject a fake.
 
 import { cached, invalidateCached } from "@/lib/auth0-cache";
 import {
