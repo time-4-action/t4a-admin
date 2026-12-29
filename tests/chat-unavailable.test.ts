@@ -8,6 +8,7 @@ vi.mock("@/lib/auth0-mgmt", () => ({
   listAllUsers: async () => [{ user_id: "auth0|1", email: "ana@example.com", name: "Ana" }],
   getRolesByUserId: async () => ({ rolesByUser: new Map() }),
 }));
+vi.mock("@/lib/current-user", () => ({ getCurrentRoles: async () => ["admin"] }));
 vi.mock("@/lib/dev-users", () => ({ getDevUserIds: async () => new Set() }));
 vi.mock("@/lib/mgmt", () => ({ getMgmtClient: () => ({ users: { delete: async (id: string) => void h.deleted.push(id) } }) }));
 

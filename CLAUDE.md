@@ -63,7 +63,8 @@ All routes except `/forbidden` and `/unauthorized` are protected by `middleware.
 1. Runs the Auth0 SDK middleware for session management.
 2. Verifies the user has the `"admin"` role by decoding the Auth0 ID token JWT directly (custom claims under `https://time-4-action.com/roles`). The Auth0 `userinfo` endpoint does not forward custom claims, so the raw JWT payload must be parsed manually.
 3. Redirects unauthenticated users to `/auth/login`.
-4. **Non-admins are routed to the B2B customer portal, not `/forbidden`.** `/portal/*` (and `/api/portal/*`) are open to any authenticated user — a customer holds no role; their identity is the session email, matched to a Metakocka partner inside the portal (see the B2B Customer Portal module). A logged-in non-admin who hits any admin route is redirected to `/portal`. Admins who lack a specific section's role still get `/forbidden`. Portal paths are recognized by `isPortalPath()` in `lib/access.ts` and are intentionally absent from `ROUTE_RULES`.
+4. **Non-admins are routed to the B2B customer portal, not `/forbidden`.** `/portal/*` (and `/api/portal/*`) are open to any authenticated user — a customer holds no role; their identity is the session email, matched to a Metakocka partner inside the portal (see the B2B Customer Portal module). A logged-in non-admin who hits any admin route is redirected to `/portal`. Admins who lack a specific section's role still get `/forbidden`. Portal paths are recognized by `isPortalPath()` in `lib/access.ts` and are intentionally absent from `ACCESS_RULES`.
+5. **Everything else needs a rule in `ACCESS_RULES`** (`lib/access.ts`): path, sections and, where they differ, methods. The same list gates the agent bridge. A path without a rule is refused (an API with a JSON 403, a page with `/forbidden`), and `tests/access-rules.test.ts` fails until a new page or route has one. The user and role routes (`/api/admin/users/*`, `/api/admin/roles/*`) also check for themselves (`lib/route-guard.ts`): role assignment needs `access-admin`; anything touching an admin role, and the email, password, blocked state or deletion of someone who holds one, needs `admin`; nobody can give themselves a role.
 
 Auth0 session client: `lib/auth.ts` (singleton `auth0`).  
 Auth0 Management API client: `lib/mgmt.ts` (singleton `ManagementClient`, lazy-initialized).
@@ -364,7 +365,7 @@ calls **no backend** and stores nothing. Each snippet is scriptless: only markup
 | Radar Chart builder | `/builder/radar-chart` | Performance octagon — single dataset or a comparison dropdown; axes, values, and optional colours. |
 | Range Bars builder | `/builder/range-bars` | Feel / rider-goal bars — two-pole or labelled-scale mode, optional marker + band colour. Add any number of bars. |
 | Section Layout composer | `/builder/layout` | Arranges the components above into rows and columns — see the composer section below. |
-| Builder Access | `/builder/access` | Per-user toggle of the `builder-admin` role. Reuses `<AccessManager>` (`fuchsia` accent); super-admin only (mapped to the `system` section in `ROUTE_RULES`, like the other `*/access` pages). |
+| Builder Access | `/builder/access` | Per-user toggle of the `builder-admin` role. Reuses `<AccessManager>` (`fuchsia` accent); super-admin only (mapped to the `system` section in `ACCESS_RULES`, like the other `*/access` pages). |
 
 Each builder holds its own state, generates the markup in a `useMemo`, and renders
 through the shared `BuilderShell` in `app/builder/builder-ui.tsx` (which also holds

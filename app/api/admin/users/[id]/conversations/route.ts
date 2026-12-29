@@ -1,7 +1,11 @@
 import { CHAT_UNAVAILABLE, chatOrNull, listConversations } from "@/lib/chat-db";
+import { requireSection } from "@/lib/route-guard";
 import { NextResponse } from "next/server";
 
+// What a person wrote to the AI. Only the user page (Users section) shows it.
 export async function GET(_req: Request, { params }: { params: Promise<{ id: string }> }) {
+  const caller = await requireSection("general");
+  if (caller instanceof NextResponse) return caller;
   try {
     const { id: userId } = await params;
     const docs = await chatOrNull(listConversations(userId));

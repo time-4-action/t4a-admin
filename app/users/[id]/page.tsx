@@ -2,6 +2,7 @@ import { chatOrNull, countConversations, listLimits, listUsage } from "@/lib/cha
 import { ChatUnavailableNotice } from "@/components/chat-unavailable";
 import { getMgmtClient } from "@/lib/mgmt";
 import { getCurrentRoles } from "@/lib/current-user";
+import { canSee } from "@/lib/access";
 import { canImpersonateUser } from "@/lib/portal-impersonation";
 import { isDevRole, isAiRole } from "@/lib/ai-role";
 import { UserDetailStats, UserUsageTable, UserDetailSidebar, UserConversations } from "./user-detail-client";
@@ -162,6 +163,7 @@ export default async function UserDetailPage({ params }: { params: Promise<{ id:
             allRoles={allRoles}
             currentRoles={currentRoles}
             canViewAs={canViewAs}
+            canAssign={canSee(viewerRoles, "access")}
           />
         </aside>
       </div>

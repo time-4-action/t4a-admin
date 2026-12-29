@@ -236,7 +236,7 @@ async function toggleAiAccess(user: any) {
                           <button
                             onClick={() => hasAi ? toggleAiAccess(u) : setAiConfirmTarget(u)}
                             disabled={!aiRole || togglingId === u.id}
-                            title={hasAi ? "Revoke AI access" : "Grant AI access"}
+                            title={!aiRole ? "Changing AI access needs the Access section" : hasAi ? "Revoke AI access" : "Grant AI access"}
                             className={cn(
                               "flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-full border transition-all",
                               hasAi
@@ -288,9 +288,12 @@ async function toggleAiAccess(user: any) {
                             <Button size="sm" variant="ghost" className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground" title="Set limit" onClick={() => setLimitTarget(u)}>
                               <Gauge className="w-3.5 h-3.5" />
                             </Button>
-                            <Button size="sm" variant="ghost" className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground" title="Manage roles" onClick={() => setRoleTarget(u)}>
-                              <ShieldCheck className="w-3.5 h-3.5" />
-                            </Button>
+                            {/* The role list only loads for people with the Access section. */}
+                            {allRoles.length > 0 && (
+                              <Button size="sm" variant="ghost" className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground" title="Manage roles" onClick={() => setRoleTarget(u)}>
+                                <ShieldCheck className="w-3.5 h-3.5" />
+                              </Button>
+                            )}
                             <Button size="sm" variant="ghost" className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground" title="Edit user" onClick={() => setEditTarget(u)}>
                               <Pencil className="w-3.5 h-3.5" />
                             </Button>

@@ -54,6 +54,7 @@ export default function RoleDialog({ user, onClose }: { user: any; onClose: () =
   const [activeIds, setActiveIds] = useState<string[]>([]);
   const [originalIds, setOriginalIds] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [confirming, setConfirming] = useState(false);
   const [confirmToggles, setConfirmToggles] = useState<Record<string, boolean>>({});
@@ -104,12 +105,17 @@ export default function RoleDialog({ user, onClose }: { user: any; onClose: () =
     setSaving(true);
     const assign = activeIds.filter((r) => !originalIds.includes(r));
     const remove = originalIds.filter((r) => !activeIds.includes(r));
-    await fetch(`/api/admin/users/${encodeURIComponent(user.id)}/roles`, {
+    const res = await fetch(`/api/admin/users/${encodeURIComponent(user.id)}/roles`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ assign, remove }),
     });
     setSaving(false);
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setError(data.error ?? "Failed to save");
+      return;
+    }
     onClose();
   }
 
@@ -119,6 +125,7 @@ export default function RoleDialog({ user, onClose }: { user: any; onClose: () =
   return (
     <Dialog open onOpenChange={onClose}>
       <DialogContent className="max-w-sm">
+        {error && <p role="alert" className="text-[12px] text-destructive">{error}</p>}
         {!confirming ? (
           <>
             <DialogHeader className="pb-0">

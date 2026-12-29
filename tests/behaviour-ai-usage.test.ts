@@ -10,6 +10,7 @@ vi.mock("@/lib/auth0-mgmt", () => ({
   ],
   getRolesByUserId: async () => ({ rolesByUser: new Map([["auth0|1", ["AI User"]], ["auth0|dev", ["dev"]]]) }),
 }));
+vi.mock("@/lib/current-user", () => ({ getCurrentRoles: async () => ["admin"] }));
 vi.mock("@/lib/dev-users", () => ({ getDevUserIds: async () => new Set(["auth0|dev"]) }));
 vi.mock("@/lib/mgmt", () => ({ getMgmtClient: () => ({ users: { delete: async (id: string) => void h.deleted.push(id) } }) }));
 

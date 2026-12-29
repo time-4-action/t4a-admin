@@ -1,6 +1,9 @@
 import { assertChatPurgeable, CHAT_UNAVAILABLE, ChatUnavailable, purgeChatUser } from "@/lib/chat-db";
 import { getMgmtClient } from "@/lib/mgmt";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
+import { isSuperAdmin } from "@/lib/access";
+import { auth0Failure, isAdminUser, refuse, requireSection } from "@/lib/route-guard";
+import { userChanges } from "@/lib/user-fields";
 import { NextRequest, NextResponse } from "next/server";
 
 // Cache the management API token to avoid a round-trip on every request
@@ -26,11 +29,34 @@ async function getMgmtToken(): Promise<string> {
   return _mgmtToken!;
 }
 
+// Change a user: { name?, email?, picture? }, and for a super admin also { password?,
+// blocked? }. The email of someone with an admin role is a super admin's to change.
 export async function PATCH(req: NextRequest) {
+  const caller = await requireSection("general");
+  if (caller instanceof NextResponse) return caller;
   // Extract ID from URL directly — avoids any params-decoding ambiguity
   const segments = new URL(req.url).pathname.split("/");
   const userId = decodeURIComponent(segments[segments.length - 1]);
-  const payload = await req.json();
+  const parsed = userChanges(await req.json().catch(() => null));
+  if (!parsed.ok) return refuse(parsed.error, 400);
+  const payload = parsed.fields;
+
+  if (!isSuperAdmin(caller)) {
+    if ("password" in payload || "blocked" in payload) {
+      return refuse("Only a super admin can set a password or block a user.");
+    }
+    if ("email" in payload) {
+      try {
+        // The edit form always sends the address: an unchanged one is no change.
+        const current = (await getMgmtClient().users.get(userId)) as { email?: string };
+        if (current.email === payload.email) delete payload.email;
+        else if (await isAdminUser(userId)) return refuse("Only a super admin can change the email of someone with an admin role.");
+      } catch (err) {
+        return auth0Failure(err, "Failed to update");
+      }
+    }
+  }
+  if (Object.keys(payload).length === 0) return NextResponse.json({ ok: true });
 
   const domain = process.env.AUTH0_ISSUER_BASE_URL!;
   const token = await getMgmtToken();
@@ -48,11 +74,23 @@ export async function PATCH(req: NextRequest) {
   return NextResponse.json({ ok: true });
 }
 
+// Delete a user, with { purge: true } their AI usage, limit and conversations too.
+// Someone with an admin role can only be deleted by a super admin.
 export async function DELETE(req: NextRequest) {
+  const caller = await requireSection("general");
+  if (caller instanceof NextResponse) return caller;
   const { purge } = await req.json().catch(() => ({ purge: false }));
   const segments = new URL(req.url).pathname.split("/");
   const userId = decodeURIComponent(segments[segments.length - 1]);
   const mgmt = getMgmtClient();
+
+  if (!isSuperAdmin(caller)) {
+    try {
+      if (await isAdminUser(userId)) return refuse("Only a super admin can delete someone with an admin role.");
+    } catch (err) {
+      return auth0Failure(err, "Failed to delete");
+    }
+  }
 
   // The AI data lives in the chat app's database. Check that it can be deleted before the
   // user is gone: afterwards there is no page left to ask for the purge again.

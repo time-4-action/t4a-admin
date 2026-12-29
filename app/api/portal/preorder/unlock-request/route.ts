@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { resolvePortalAccount } from "@/lib/portal";
 import { getSql } from "@/lib/db";
-import { toId, toSubmissionView } from "@/lib/preorder";
+import { toId, toPortalSubmissionView } from "@/lib/preorder";
 import { submissions } from "@/models/preorder-submission";
 
 export const runtime = "nodejs";
@@ -37,5 +37,5 @@ export async function POST(request: Request) {
   });
   if (!requested) return NextResponse.json({ error: "not locked" }, { status: 400 });
 
-  return NextResponse.json({ submission: toSubmissionView(doc) });
+  return NextResponse.json({ submission: toPortalSubmissionView(doc) });
 }

@@ -27,7 +27,7 @@ import "server-only";
 //      log line per call names the method, route, actor and status.
 
 import { NextRequest } from "next/server";
-import { canSee, hasAnyAccess, sectionForPath, SECTION_ROLES, type SectionKey } from "@/lib/access";
+import { ANY_ADMIN, canOpen, hasAnyAccess, ruleForPath, SECTION_ROLES, type SectionKey } from "@/lib/access";
 import { runAsAgentActor } from "@/lib/agent-actor";
 import { agentAuth, agentError, agentJson, agentWriteAuth, parseActor, scrubSecrets } from "@/lib/agent-api";
 import { lookupAgentIdentity } from "@/lib/agent-identity";
@@ -68,6 +68,19 @@ export function matchRoute(path: string): { route: BridgeRoute; params: Record<s
 // Literal routes first, so "/api/admin/preorder/customers/sync" never matches "[partnerMkId]".
 BRIDGE_ROUTES.sort((a, b) => (a.pattern.match(/\[/g)?.length ?? 0) - (b.pattern.match(/\[/g)?.length ?? 0));
 
+function sectionsFor(path: string, method: string): readonly SectionKey[] {
+  const rule = ruleForPath(path, method);
+  return rule && rule.sections !== ANY_ADMIN ? rule.sections : [];
+}
+
+// The one section that opens every method of the route, or null when it depends on the
+// method (the users routes): a refused call names the section it needs.
+function catalogSection(r: BridgeRoute): SectionKey | null {
+  const per = Object.keys(r.methods).map((m) => sectionsFor(r.pattern, m));
+  const [first] = per[0] ?? [];
+  return first && per.every((s) => s.length === 1 && s[0] === first) ? first : null;
+}
+
 /** GET /api/agent/admin: what the agent may call, with each handler's documentation. */
 export function bridgeCatalog() {
   return {
@@ -77,7 +90,7 @@ export function bridgeCatalog() {
       "'replace' replace the whole thing: GET it first and send it back changed.",
     routes: BRIDGE_ROUTES.map((r) => ({
       path: r.pattern,
-      section: sectionForPath(r.pattern),
+      section: catalogSection(r),
       about: r.header || undefined,
       methods: r.methods,
     })),
@@ -120,10 +133,13 @@ export async function handleBridge(req: Request): Promise<Response> {
   const who = await lookupAgentIdentity(actor.sub).catch(() => undefined);
   if (who === undefined) return agentError("could not look up the person's roles in Auth0, try again", 503);
   if (who === null) return agentError("this person has no account in the admin", 403);
-  const section = sectionForPath(path);
   if (!hasAnyAccess(who.roles)) return agentError(`${actor.name} has no access to the admin`, 403);
-  if (section && !canSee(who.roles, section)) {
-    return agentError(`${actor.name} has no access to the ${SECTION_NAMES[section]} section (needs one of: ${SECTION_ROLES[section].join(", ")})`, 403);
+  if (!canOpen(who.roles, path, method)) {
+    const sections = sectionsFor(path, method);
+    if (!sections.length) return agentError(`${path} has no access rule yet, so it is closed`, 403);
+    const names = sections.map((s) => SECTION_NAMES[s]).join(" or ");
+    const roles = [...new Set(sections.flatMap((s) => SECTION_ROLES[s]))].join(", ");
+    return agentError(`${actor.name} has no access to the ${names} section (needs one of: ${roles})`, 403);
   }
 
   // The inner request: the same path, the agent's query and JSON body, no cookies.
