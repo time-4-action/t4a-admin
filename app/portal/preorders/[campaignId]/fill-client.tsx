@@ -913,7 +913,9 @@ export default function FillClient({
               {locked && !submitted && (
                 <div className="bg-muted/30 px-4 py-2.5 text-[13px] text-muted-foreground flex items-center gap-2">
                   <Lock className="w-4 h-4 shrink-0" />
-                  This campaign is closed. You&rsquo;re viewing your preorder as it was saved.
+                  {unconfirmed
+                    ? "This is what you submitted. It can\u2019t be changed until we know whether it arrived."
+                    : "This campaign is closed. You\u2019re viewing your preorder as it was saved."}
                 </div>
               )}
               {locked && submitted && (
