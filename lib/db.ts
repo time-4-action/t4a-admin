@@ -1,0 +1,230 @@
+// lib/db.ts — the app's own Postgres database (DATABASE_URL): connection and schema.
+import { randomBytes } from "node:crypto";
+import postgres from "postgres";
+import { cleanText } from "@/lib/schema";
+
+export type Sql = postgres.Sql | postgres.TransactionSql;
+
+// One pool per process, cached on globalThis so dev HMR reuses it. The role allows 30
+// connections on the shared server.
+const globalForDb = globalThis as unknown as { _t4aSql?: postgres.Sql };
+
+export function getSql(): postgres.Sql {
+  if (globalForDb._t4aSql) return globalForDb._t4aSql;
+  const url = process.env.DATABASE_URL;
+  if (!url) throw new Error("DATABASE_URL is not set");
+  return (globalForDb._t4aSql = connect(url, { max: 10 }));
+}
+
+export async function closeSql(): Promise<void> {
+  const sql = globalForDb._t4aSql;
+  globalForDb._t4aSql = undefined;
+  await sql?.end({ timeout: 5 });
+}
+
+export function connect(url: string, options: postgres.Options<Record<string, postgres.PostgresType>> = {}): postgres.Sql {
+  return postgres(url, {
+    idle_timeout: 60,
+    connect_timeout: 10,
+    connection: { TimeZone: "UTC" },
+    onnotice: () => {},
+    // Columns are snake_case, everything in the code is camelCase (keys inside jsonb
+    // are stored as they are).
+    transform: { column: { from: postgres.toCamel, to: postgres.fromCamel } },
+    types: { text: { to: 25, from: [25], serialize: (v: unknown) => cleanText(String(v)), parse: (v: string) => v } },
+    ...options,
+  }) as postgres.Sql;
+}
+
+/** A value for a json / jsonb column; null and undefined become SQL NULL. */
+export function jsonParam(sql: Sql, value: unknown, type: "json" | "jsonb" = "jsonb") {
+  if (value == null) return null;
+  const s = JSON.stringify(value, (_k, v) => (typeof v === "string" ? cleanText(v) : v));
+  return type === "json" ? sql`${s}::text::json` : sql`${s}::text::jsonb`;
+}
+
+/** A new id: 24 hex characters starting with the time, like every id already stored. */
+export function newId(): string {
+  return Math.floor(Date.now() / 1000).toString(16).padStart(8, "0") + randomBytes(8).toString("hex");
+}
+
+/** The id in its stored form, or null when it cannot be one. */
+export function toId(id: unknown): string | null {
+  return typeof id === "string" && /^[0-9a-f]{24}$/i.test(id) ? id.toLowerCase() : null;
+}
+
+/** An ILIKE pattern matching `q` anywhere, literally. */
+export function containsPattern(q: string): string {
+  return `%${q.replace(/[\\%_]/g, "\\$&")}%`;
+}
+
+// Schema migrations, applied in order at boot (instrumentation.ts). Append new ones;
+// never edit one that has shipped.
+const MIGRATIONS: string[] = [
+  /* 1: initial schema, moved from MongoDB */ `
+  CREATE TABLE builder_presets (
+    id            text PRIMARY KEY,
+    user_id       text NOT NULL,
+    user_email    text,
+    user_name     text,
+    builder       text NOT NULL,
+    name          text NOT NULL,
+    -- json, not jsonb: the builder compares the text of a saved config with the open
+    -- one to show "unsaved changes", so the key order has to survive.
+    config        json,
+    version_label text,
+    updated_by    jsonb,
+    notes         jsonb NOT NULL DEFAULT '[]',
+    versions      json NOT NULL DEFAULT '[]',
+    created_at    timestamptz NOT NULL,
+    updated_at    timestamptz NOT NULL
+  );
+  CREATE INDEX builder_presets_builder_idx ON builder_presets (builder, updated_at DESC);
+
+  CREATE TABLE mk_customers (
+    id                       text PRIMARY KEY,
+    partner_mk_id            text NOT NULL UNIQUE,
+    count_code               text,
+    name                     text NOT NULL,
+    emails                   text[] NOT NULL DEFAULT '{}',
+    phone                    text,
+    tax_id                   text,
+    business_entity          boolean,
+    foreign_country          boolean,
+    address                  jsonb NOT NULL DEFAULT '{}',
+    country_iso              text,
+    country_source           text,
+    country_resolver_version integer,
+    country_iso_manual       text,
+    manual_geo               jsonb,
+    mk_synced_at             timestamptz NOT NULL,
+    last_seen_in_mk          timestamptz NOT NULL,
+    stale                    boolean NOT NULL DEFAULT false,
+    created_at               timestamptz NOT NULL,
+    updated_at               timestamptz NOT NULL
+  );
+  CREATE INDEX mk_customers_name_idx ON mk_customers (name COLLATE "C", partner_mk_id COLLATE "C");
+
+  CREATE TABLE mk_customer_sync_state (
+    id          text PRIMARY KEY,
+    running     boolean NOT NULL DEFAULT false,
+    started_at  timestamptz,
+    finished_at timestamptz,
+    ok          boolean,
+    count       integer NOT NULL DEFAULT 0,
+    error       text,
+    created_at  timestamptz NOT NULL,
+    updated_at  timestamptz NOT NULL
+  );
+
+  CREATE TABLE portal_agents (
+    id            text PRIMARY KEY,
+    partner_mk_id text NOT NULL UNIQUE,
+    partner_name  text NOT NULL,
+    clients       jsonb NOT NULL DEFAULT '[]',
+    note          text,
+    created_by    text,
+    updated_by    text,
+    created_at    timestamptz NOT NULL,
+    updated_at    timestamptz NOT NULL
+  );
+
+  CREATE TABLE vat_settings (
+    id            text PRIMARY KEY,
+    key           text NOT NULL UNIQUE,
+    rates         jsonb NOT NULL DEFAULT '[]',
+    fallback_rate double precision,
+    tax_codes     jsonb NOT NULL DEFAULT '[]',
+    updated_by    text,
+    created_at    timestamptz NOT NULL,
+    updated_at    timestamptz NOT NULL
+  );
+
+  CREATE TABLE preorder_campaigns (
+    id                       text PRIMARY KEY,
+    title                    text NOT NULL,
+    season                   text,
+    currency                 text NOT NULL,
+    status                   text NOT NULL CHECK (status IN ('draft', 'open', 'closed')),
+    deadline                 timestamptz,
+    rrp_pricelist            text,
+    partner_pricelist        text,
+    share_token              text,
+    tabs                     jsonb NOT NULL DEFAULT '[]',
+    markets                  jsonb NOT NULL DEFAULT '[]',
+    customer_rules           jsonb NOT NULL DEFAULT '[]',
+    price_books              jsonb NOT NULL DEFAULT '[]',
+    vat_overrides            jsonb NOT NULL DEFAULT '[]',
+    allow_multiple_preorders boolean NOT NULL DEFAULT false,
+    created_by               text,
+    created_at               timestamptz NOT NULL,
+    updated_at               timestamptz NOT NULL
+  );
+  CREATE INDEX preorder_campaigns_share_token_idx ON preorder_campaigns (share_token);
+
+  -- campaign_id has no foreign key: a preorder can outlive its campaign (the customer
+  -- list shows "Deleted campaign").
+  CREATE TABLE preorder_access (
+    id            text PRIMARY KEY,
+    campaign_id   text NOT NULL,
+    partner_mk_id text NOT NULL,
+    partner_name  text NOT NULL,
+    partner_email text,
+    granted_at    timestamptz,
+    created_at    timestamptz NOT NULL,
+    updated_at    timestamptz NOT NULL,
+    UNIQUE (campaign_id, partner_mk_id)
+  );
+  CREATE INDEX preorder_access_partner_idx ON preorder_access (partner_mk_id);
+
+  CREATE TABLE preorder_submissions (
+    id                           text PRIMARY KEY,
+    campaign_id                  text NOT NULL,
+    partner_mk_id                text NOT NULL,
+    seq                          integer NOT NULL DEFAULT 1,
+    partner_name                 text NOT NULL,
+    partner_email                text,
+    status                       text NOT NULL CHECK (status IN ('draft', 'submitted', 'confirmed', 'closed')),
+    terms                        jsonb NOT NULL DEFAULT '{}',
+    lines                        jsonb NOT NULL DEFAULT '[]',
+    totals                       jsonb NOT NULL DEFAULT '{}',
+    confirmed_totals             jsonb NOT NULL DEFAULT '{}',
+    submitted_at                 timestamptz,
+    first_submitted_at           timestamptz,
+    submit_revision              integer NOT NULL DEFAULT 0,
+    submit_source                text,
+    submitted_by                 text,
+    unlock_request_note          text,
+    unlock_requested_at          timestamptz,
+    mk_sales_order               jsonb,
+    mk_order                     jsonb,
+    mk_sales_order_history       jsonb NOT NULL DEFAULT '[]',
+    result_published_to_customer boolean NOT NULL DEFAULT false,
+    result_published_at          timestamptz,
+    result_published_by          text,
+    published_hash               text,
+    snapshot                     jsonb,
+    created_at                   timestamptz NOT NULL,
+    updated_at                   timestamptz NOT NULL,
+    -- One row per preorder slot: two tabs submitting at once meet here.
+    UNIQUE (campaign_id, partner_mk_id, seq)
+  );
+  CREATE INDEX preorder_submissions_partner_idx ON preorder_submissions (partner_mk_id);
+  CREATE INDEX preorder_submissions_mk_order_idx ON preorder_submissions ((mk_sales_order->>'mkId'));
+  `,
+];
+
+// Bring the schema up to date. Safe when two processes boot at once: the second waits
+// for the lock and finds nothing left to do.
+export async function migrate(sql: postgres.Sql = getSql()): Promise<number> {
+  return (await sql.begin(async (tx) => {
+    await tx`SELECT pg_advisory_xact_lock(hashtext('t4a-admin-migrate'))`;
+    await tx`CREATE TABLE IF NOT EXISTS schema_migrations (version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`;
+    const [{ version }] = await tx<{ version: number }[]>`SELECT coalesce(max(version), 0)::int AS version FROM schema_migrations`;
+    for (let v = version; v < MIGRATIONS.length; v++) {
+      await tx.unsafe(MIGRATIONS[v]);
+      await tx`INSERT INTO schema_migrations (version) VALUES (${v + 1})`;
+    }
+    return MIGRATIONS.length - version;
+  })) as number;
+}
