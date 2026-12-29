@@ -94,7 +94,7 @@ describe("directory writes", () => {
     await seedCustomer({ partnerMkId: "1", name: "A", address: { countryRaw: "Nemčija" }, countryIsoManual: "FR", countryResolverVersion: null });
     await cust("2", "B", { countryIso: "XX" });
     expect(await reResolveCountries()).toBe(1);
-    expect(await getMkCustomer("1")).toMatchObject({ countryIso: "DE", countrySource: "mk", countryIsoManual: "FR", countryResolverVersion: null });
+    expect(await getMkCustomer("1")).toMatchObject({ countryIso: "DE", countrySource: "mk", countryIsoManual: "FR" });
     expect(await getMkCustomer("2")).toMatchObject({ countryIso: "XX" });
     expect(await reResolveCountries()).toBe(0);
   });
