@@ -295,6 +295,8 @@ describe("portal", () => {
     const first = await json(await join.POST(post({ token: "tok-1" })));
     expect(first.body).toEqual({ campaignId: id, title: "Season 27", account: { mkId: "p1", name: "Shop One", own: true } });
     const grant = async () => (await json(await campaignSubs.GET(at(), ctx(id)))).body.unlocked;
+    // The country comes from the customer directory, which joining fills in the background.
+    await vi.waitFor(async () => expect((await grant())[0].countryIso).toBe("SI"));
     const a = await grant();
     await tick();
     h.partners.p1 = { ...h.partners.p1, name: "Shop Renamed" };
