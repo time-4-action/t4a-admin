@@ -1,6 +1,6 @@
 /**
- * Is the login this person
- * came in with still true? The login service says no after a block, a logout, a new password, a changed email or other roles.
+ * Is the login this person came in with still true? The login service says no after a block, a logout, a new password, a
+ * changed email or other roles.
  * Then they go to /auth/login: whoever may still log in comes straight back, with their new roles.
  *
  * Works in proxy.ts (Node) and in middleware.ts (Edge): only web standards, no node: modules.
