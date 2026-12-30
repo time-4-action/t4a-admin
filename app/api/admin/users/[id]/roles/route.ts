@@ -7,6 +7,7 @@ import { isDevRole } from "@/lib/ai-role";
 import { isSuperAdmin, isPrivilegedRoleName } from "@/lib/access";
 import { getCurrentUserId } from "@/lib/current-user";
 import { auth0Failure, refuse, requireSection } from "@/lib/route-guard";
+import { keepSuperAdmin } from "@/lib/super-admins";
 import { NextRequest, NextResponse } from "next/server";
 
 const isIdList = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string" && x !== "");
@@ -82,10 +83,15 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
   }
 
   if (safeAssign.length || safeRemove.length) {
-    try {
+    const save = async () => {
       const headers = await actingHeaders(auth0);
       if (safeAssign.length) await mgmt.users.roles.assign(userId, { roles: safeAssign }, { headers });
       if (safeRemove.length) await mgmt.users.roles.delete(userId, { roles: safeRemove }, { headers });
+      return null;
+    };
+    try {
+      const refused = safeRemove.some((rid) => adminRoleIds.has(rid)) ? await keepSuperAdmin(userId, save) : await save();
+      if (refused) return refused;
     } catch (err) {
       return auth0Failure(err, "Failed to save");
     } finally {

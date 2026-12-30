@@ -6,6 +6,7 @@ import { invalidateAuth0Cache } from "@/lib/auth0-cache";
 import { isSuperAdmin } from "@/lib/access";
 import { getCurrentUserId } from "@/lib/current-user";
 import { auth0Failure, isAdminUser, refuse, requireSection } from "@/lib/route-guard";
+import { keepSuperAdmin } from "@/lib/super-admins";
 import { userChanges } from "@/lib/user-fields";
 import { NextRequest, NextResponse } from "next/server";
 
@@ -63,6 +64,15 @@ export async function PATCH(req: NextRequest) {
   if (payload.blocked === true && userId === (await getCurrentUserId())) return refuse("You can't block yourself.", 400);
   if (Object.keys(payload).length === 0) return NextResponse.json({ ok: true });
 
+  if (payload.blocked !== true) return save(userId, payload);
+  try {
+    return await keepSuperAdmin(userId, () => save(userId, payload));
+  } catch (err) {
+    return auth0Failure(err, "Failed to update");
+  }
+}
+
+async function save(userId: string, payload: object): Promise<NextResponse> {
   const domain = process.env.AUTH0_ISSUER_BASE_URL!;
   const token = await getMgmtToken();
   const res = await fetch(`${domain}/api/v2/users/${encodeURIComponent(userId)}`, {
@@ -79,14 +89,15 @@ export async function PATCH(req: NextRequest) {
 }
 
 // Delete a user, with { purge: true } their AI usage, limit and conversations too.
-// Someone with an admin role can only be deleted by a super admin.
+// Someone with an admin role can only be deleted by a super admin, nobody can delete themselves,
+// and the last super admin stays.
 export async function DELETE(req: NextRequest) {
   const caller = await requireSection("general");
   if (caller instanceof NextResponse) return caller;
   const { purge } = await req.json().catch(() => ({ purge: false }));
   const segments = new URL(req.url).pathname.split("/");
   const userId = decodeURIComponent(segments[segments.length - 1]);
-  const mgmt = getMgmtClient();
+  if (userId === (await getCurrentUserId())) return refuse("You can't delete your own account.", 400);
 
   if (!isSuperAdmin(caller)) {
     try {
@@ -110,7 +121,11 @@ export async function DELETE(req: NextRequest) {
   }
 
   try {
-    await mgmt.users.delete(userId, { headers: await actingHeaders(auth0) });
+    const refused = await keepSuperAdmin(userId, async () => {
+      await getMgmtClient().users.delete(userId, { headers: await actingHeaders(auth0) });
+      return null;
+    });
+    if (refused) return refused;
   } catch (err) {
     return auth0Failure(err, "Failed to delete");
   }

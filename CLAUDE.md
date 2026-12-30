@@ -1220,7 +1220,7 @@ without them the route answers 503.
 | Route | Methods | Notes |
 |---|---|---|
 | `/users` | GET, POST | List all non-dev users with usage+limit; create a new user (requires `email` and `password`, with Auth0 also `username`) |
-| `/users/[id]` | GET, PATCH, DELETE | Single user detail, update, delete |
+| `/users/[id]` | GET, PATCH, DELETE | Single user detail, update, delete. Whatever takes a super admin away (delete, block, role) goes through `keepSuperAdmin` (`lib/super-admins.ts`): the last one stays |
 | `/users/[id]/roles` | GET, PATCH | Get or update roles assigned to a user (PATCH accepts `{ assign: string[], remove: string[] }`) |
 | `/users/[id]/limit` | GET, POST, DELETE | Manage per-user spending limits |
 | `/users/[id]/send-password-reset` | POST | Trigger Auth0 password reset email |

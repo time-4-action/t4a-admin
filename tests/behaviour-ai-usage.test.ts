@@ -3,6 +3,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 
 const h = vi.hoisted(() => ({ deleted: [] as string[] }));
 vi.mock("@/lib/auth0-mgmt", () => ({
+  listAllRolesNow: async () => [],
   listAllUsers: async () => [
     { user_id: "auth0|1", email: "ana@example.com", name: "Ana", picture: "p1" },
     { user_id: "auth0|2", email: "bor@example.com", name: "Bor", picture: "p2" },
@@ -12,7 +13,7 @@ vi.mock("@/lib/auth0-mgmt", () => ({
 }));
 vi.mock("@/lib/current-user", () => ({ getCurrentRoles: async () => ["admin"], getCurrentUserId: async () => "auth0|me" }));
 vi.mock("@/lib/dev-users", () => ({ getDevUserIds: async () => new Set(["auth0|dev"]) }));
-vi.mock("@/lib/mgmt", () => ({ getMgmtClient: () => ({ users: { delete: async (id: string) => void h.deleted.push(id) } }) }));
+vi.mock("@/lib/mgmt", () => ({ getMgmtClient: () => ({ roles: {}, users: { delete: async (id: string) => void h.deleted.push(id) } }) }));
 
 import { NextRequest } from "next/server";
 import { startDb, stopDb, clearDb } from "./helpers/db";

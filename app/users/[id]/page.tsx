@@ -173,6 +173,7 @@ export default async function UserDetailPage({ params, searchParams }: { params:
             blocked={blocked}
             blockEndsLogins={loginServiceHost() !== null}
             askBlock={(await searchParams).block === "1"}
+            isSelf={viewerId === id}
           />
         </aside>
       </div>

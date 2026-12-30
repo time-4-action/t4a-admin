@@ -443,6 +443,7 @@ export function UserDetailSidebar({
   blocked,
   blockEndsLogins = false,
   askBlock = false,
+  isSelf = false,
 }: {
   user: { id: string; name: string; email: string; picture?: string; limit: LimitDoc };
   allRoles: Role[];
@@ -457,6 +458,8 @@ export function UserDetailSidebar({
   blockEndsLogins?: boolean;
   // Opened to block (from the delete dialog of the list): show the confirmation.
   askBlock?: boolean;
+  // Nobody deletes their own account (the API refuses it too).
+  isSelf?: boolean;
 }) {
   const router = useRouter();
   const { currency, toDisplay, toUsd } = useCurrency();
@@ -865,7 +868,7 @@ export function UserDetailSidebar({
       )}
 
       {/* ── Danger Zone ──────────────────────────────────────────────────── */}
-      <SidebarCard icon={Lock} title="Danger Zone">
+      {!isSelf && <SidebarCard icon={Lock} title="Danger Zone">
         {!deleteExpanded ? (
           <button
             onClick={() => setDeleteExpanded(true)}
@@ -915,7 +918,7 @@ export function UserDetailSidebar({
             </div>
           </div>
         )}
-      </SidebarCard>
+      </SidebarCard>}
 
     </div>
   );

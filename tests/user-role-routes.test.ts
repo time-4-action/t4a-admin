@@ -175,6 +175,7 @@ beforeEach(async () => {
   for (const name of ROLES) h.roles.set(role(name), { id: role(name), name } satisfies Role);
   person("plain", "AI User");
   person("boss", "admin");
+  person("chief", "admin");
   person("keeper", "warranty-admin");
   person("dev", "dev");
   person("other-app", "agent-admin");

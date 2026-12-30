@@ -44,6 +44,7 @@ type AiFilter = "all" | "ai" | "no-ai";
 export default function UsersPage() {
   const [users, setUsers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [me, setMe] = useState<string | null>(null);
   const [chatUnavailable, setChatUnavailable] = useState(false);
   const [allRoles, setAllRoles] = useState<Role[]>([]);
   const [search, setSearch] = useState("");
@@ -68,6 +69,7 @@ const [aiConfirmTarget, setAiConfirmTarget] = useState<any>(null);
 
   useEffect(() => {
     reload();
+    fetch("/api/admin/me").then((r) => r.json()).then((d) => setMe(d?.id ?? null)).catch(() => {});
     fetch("/api/admin/roles").then((r) => r.json()).then((data) => {
       if (Array.isArray(data)) setAllRoles(data);
     });
@@ -301,9 +303,11 @@ async function toggleAiAccess(user: any) {
                             <Button size="sm" variant="ghost" className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground" title="Edit user" onClick={() => setEditTarget(u)}>
                               <Pencil className="w-3.5 h-3.5" />
                             </Button>
-                            <Button size="sm" variant="ghost" className="h-7 w-7 p-0 text-muted-foreground hover:text-destructive" title="Delete user" onClick={() => setDeleteTarget(u)}>
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </Button>
+                            {u.id !== me && (
+                              <Button size="sm" variant="ghost" className="h-7 w-7 p-0 text-muted-foreground hover:text-destructive" title="Delete user" onClick={() => setDeleteTarget(u)}>
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </Button>
+                            )}
                           </div>
                         </TableCell>
                       </TableRow>
