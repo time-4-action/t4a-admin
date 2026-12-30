@@ -554,6 +554,27 @@ describe("a login that no longer counts", () => {
     expect(h.checks).toBe(0);
   });
 
+  it.each(["tenant.eu.auth0.com/", "https://tenant.eu.auth0.com", "https://tenant.eu.auth0.com/", "Tenant.EU.Auth0.com", " tenant.eu.auth0.com ", "", undefined])("the domain %j is not our login service", async (domain) => {
+    useLogin("Auth0");
+    if (domain === undefined) delete process.env.AUTH0_DOMAIN;
+    else process.env.AUTH0_DOMAIN = domain;
+    h.active = false;
+    expect((await open("/users")).headers.get("x-middleware-next")).toBe("1");
+    expect(h.checks).toBe(0);
+    await changeAfter(600, CHANGES[0]);
+    expect([h.sent, h.renewed]).toEqual([[{}], 0]);
+    h.calls.length = 0;
+    expect((await browser(["user-admin"], "POST", `${PLAIN}/send-password-reset`)).status).toBe(200);
+    expect(h.calls[0]).toContain("/dbconnections/change_password");
+  });
+
+  it.each(["login.example.com/", "https://login.example.com/", "LOGIN.example.com"])("the domain %j is our login service", async (domain) => {
+    process.env.AUTH0_DOMAIN = domain;
+    h.active = false;
+    expect((await open("/users")).status).toBe(303);
+    expect(h.checks).toBe(1);
+  });
+
   it("no answer: an error page, never a redirect", async () => {
     h.active = 500;
     for (const path of ["/users", U]) {

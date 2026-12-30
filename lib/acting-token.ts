@@ -10,6 +10,7 @@
  * With Auth0 as the domain it does nothing: no header, no renewing.
  */
 import type { Auth0Client } from "@auth0/nextjs-auth0/server";
+import { loginServiceHost } from "@/lib/login-check";
 
 type Auth0 = Pick<Auth0Client, "getSession" | "updateSession"> & { getAccessToken(options: { refresh?: boolean }): Promise<unknown> };
 type Session = NonNullable<Awaited<ReturnType<Auth0["getSession"]>>>;
@@ -23,8 +24,7 @@ const shared = globalThis as unknown as { _renewedLogins?: Map<string, Session["
 const newest: Map<string, Session["tokenSet"]> = (shared._renewedLogins ??= new Map());
 
 export async function actingHeaders(auth0: Auth0, maxAgeSec = 120): Promise<Record<string, string>> {
-  const domain = process.env.AUTH0_DOMAIN ?? "";
-  if (!domain || domain.endsWith(".auth0.com")) return {};
+  if (!loginServiceHost()) return {};
   const session = await auth0.getSession();
   let token = session?.tokenSet?.idToken;
   if (!session || !token) return { "x-acting-token": "" };

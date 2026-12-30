@@ -21,14 +21,23 @@ const seen = new Map<string, { at: number; ok: boolean }>();
 const asking = new Map<string, Promise<Answer>>();
 let quietUntil = 0;
 
+/**
+ * The host of our own login service, or null while the login is Auth0 or not set. The setting counts in any spelling:
+ * with https://, a slash at the end or upper case.
+ */
+export function loginServiceHost(): string | null {
+  const host = (process.env.AUTH0_DOMAIN ?? "").trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  return !host || host.endsWith(".auth0.com") ? null : host;
+}
+
 async function hash(text: string): Promise<string> {
   const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
   return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
 }
 
 export async function loginStillTrue(idToken: string | undefined): Promise<Answer> {
-  const domain = process.env.AUTH0_DOMAIN ?? "";
-  if (!domain || domain.endsWith(".auth0.com")) return "yes";
+  const domain = loginServiceHost();
+  if (!domain) return "yes";
   if (!idToken) return "no";
   const key = await hash(idToken);
   const last = seen.get(key);

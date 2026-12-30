@@ -1,3 +1,4 @@
+import { loginServiceHost } from "@/lib/login-check";
 import { getMgmtClient } from "@/lib/mgmt";
 import { auth0Failure, refuse, requireSection } from "@/lib/route-guard";
 import { NextRequest, NextResponse } from "next/server";
@@ -17,7 +18,7 @@ export async function POST(_: NextRequest, { params }: { params: Promise<{ id: s
   const domain = process.env.AUTH0_ISSUER_BASE_URL!;
 
   // Our own login service sends it when the management API asks; Auth0 has another address for it.
-  if (!domain.includes(".auth0.com")) {
+  if (loginServiceHost()) {
     try {
       // This plain fetch answers with an error status, it does not throw one.
       const res = await getMgmtClient().fetch(`users/${encodeURIComponent(userId)}/send-password-reset`, { method: "POST" });
