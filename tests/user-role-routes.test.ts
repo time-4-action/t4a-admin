@@ -501,7 +501,7 @@ describe("what the login service refuses reaches the page", () => {
   beforeAll(() => useLogin("login service"));
   it("a new user it does not accept", async () => {
     h.refusal = { status: 400, body: { message: "PasswordStrengthError: use 10 to 128 characters" } };
-    expect(await browser(["user-admin"], "POST", U, { email: "n@example.com", password: "p" })).toEqual({ status: 400, body: { error: h.refusal.body.message } });
+    expect(await browser(["user-admin"], "POST", U, { email: "n@example.com", password: "p" })).toEqual({ status: 400, body: { error: "Password: use 10 to 128 characters" } });
   });
   it("a reset email that was not sent is not reported as sent", async () => {
     h.refusal = { status: 503, body: { message: "Mail is switched off." } };
