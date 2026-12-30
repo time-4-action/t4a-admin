@@ -30,6 +30,7 @@ vi.mock("@/lib/metakocka", async (importOriginal) => {
 import { startDb, stopDb, clearDb, count, create, get, patchRow } from "./helpers/db";
 import { MkFake } from "./helpers/mk-fake";
 import { baseCampaign, vatConfig } from "./helpers/fixtures";
+import { setAgentIdentityLookupForTests } from "@/lib/agent-identity";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
 import { saveOrSubmitPreorder } from "@/lib/preorder-submit";
 import { campaigns, type IPreorderCampaign } from "@/models/preorder-campaign";
@@ -41,6 +42,7 @@ import { portalAgents } from "@/models/portal-agent";
 import * as campaignStatusRoute from "@/app/api/agent/preorders/campaigns/[id]/status/route";
 import * as submissionActionRoute from "@/app/api/agent/preorders/submissions/[id]/action/route";
 import * as submissionRoute from "@/app/api/agent/preorders/submissions/[id]/route";
+import * as termsRoute from "@/app/api/agent/preorders/campaigns/[id]/terms/route";
 import * as accessRoute from "@/app/api/agent/preorders/access/route";
 import * as runRoute from "@/app/api/agent/automation/run/route";
 import * as customerSyncRoute from "@/app/api/agent/customers/sync/route";
@@ -51,6 +53,8 @@ const WRITE = "w".repeat(64);
 const READ = "r".repeat(64);
 const ACTOR = { sub: "auth0|staff-1", name: "Maja Novak", email: "maja@t4a.test" };
 const LABEL = "Maja Novak (T4A agent)";
+// What the login says about the person behind the call: their roles, null = no account or blocked.
+let roles: string[] | null | "down" = ["admin"];
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Mod = { POST: (req: Request, ctx: any) => Promise<Response> };
@@ -101,6 +105,10 @@ const infoSpy = vi.spyOn(console, "info").mockImplementation(() => undefined);
 beforeAll(async () => {
   process.env.AGENT_WRITE_TOKEN = WRITE;
   process.env.AGENT_READ_TOKEN = READ;
+  setAgentIdentityLookupForTests(async () => {
+    if (roles === "down") throw new Error("down");
+    return roles && { email: ACTOR.email, roles };
+  });
   await startDb();
 });
 afterAll(async () => {
@@ -112,6 +120,7 @@ afterAll(async () => {
 beforeEach(async () => {
   await clearDb();
   invalidateAuth0Cache();
+  roles = ["admin"];
   h.fake = new MkFake();
   h.callMetakocka.mockReset();
   infoSpy.mockClear();
@@ -156,6 +165,48 @@ describe("write auth + actor (every POST route)", () => {
     }
     expect((await get(campaigns, campaign._id)).status).toBe("open");
     expect(infoSpy).not.toHaveBeenCalled();
+  });
+
+  // [name, route, a call that would do something, the roles besides admin that may]
+  it("only for a person who exists, isn't blocked and has the role the page needs", async () => {
+    const run = vi.fn(async () => Response.json({ started: true }, { status: 202 }));
+    vi.stubGlobal("fetch", run);
+    Object.assign(process.env, { MK_API_BASE: "http://mk.test", MK_API_TOKEN: "t" });
+    const customers = ["preorder-admin", "customers-admin"], preorder = ["preorder-admin"];
+    const all = ["user-admin", "access-admin", "ai-admin", "warranty-admin", "partners-admin", "automation-admin", "builder-admin", "documents-admin", "preorder-admin", "customers-admin", "agent-admin"];
+    const calls: [string, Mod, object, string[]][] = [
+      ["campaign status", campaignStatusRoute, { status: "closed" }, preorder],
+      ["campaign terms", termsRoute, { layer: "campaign", tiers: [{ tabId: "tab-sails", tiers: [{ minAmount: 1, discountPct: 1 }] }] }, preorder],
+      ["submission action", submissionActionRoute, { action: "dismiss-unlock-request" }, preorder],
+      ["access", accessRoute, { campaignId: "", partnerMkId: "p1", grant: true }, preorder],
+      ["automation run", runRoute, { type: "products" }, ["automation-admin"]],
+      ["customer sync", customerSyncRoute, {}, customers],
+      ["customer", customerRoute, { countryIso: "SI" }, customers],
+      ["agent clients", agentClientsRoute, { note: "x" }, customers],
+    ];
+    const campaign = await makeCampaign();
+    await dir("p1", "Surf Shop X");
+    await create(portalAgents, { partnerMkId: "p1", partnerName: "Agent", clients: [] });
+    const before = JSON.stringify([await get(campaigns, campaign._id), await get(mkCustomers, { partnerMkId: "p1" }), await get(portalAgents, { partnerMkId: "p1" })]);
+    const go = (mod: Mod, body: object) => {
+      invalidateAuth0Cache();
+      return post(mod, { actor: ACTOR, ...body, ...("campaignId" in body && { campaignId: campaign._id }) }, { id: campaign._id, partnerMkId: "p1" });
+    };
+    for (const [name, mod, body, may] of calls) {
+      for (const [who, status] of [[null, 403], [[], 403], ["down", 503], ...all.filter((r) => !may.includes(r)).map((r) => [[r], 403])] as [typeof roles, number][]) {
+        roles = who;
+        const r = await go(mod, body);
+        expect([r.status, typeof r.body.error], `${name} as ${JSON.stringify(who)}`).toEqual([status, "string"]);
+      }
+    }
+    expect([await count(accessGrants), run.mock.calls.length, h.callMetakocka.mock.calls.length]).toEqual([0, 0, 0]);
+    expect(JSON.stringify([await get(campaigns, campaign._id), await get(mkCustomers, { partnerMkId: "p1" }), await get(portalAgents, { partnerMkId: "p1" })])).toBe(before);
+    // Those who may get past the check, whatever the route itself then says.
+    for (const [name, mod, body, may] of calls.filter(([n]) => n !== "customer sync")) for (const r of ["admin", ...may]) {
+      roles = [r];
+      expect([401, 403, 503], `${name} as ${r}`).not.toContain((await go(mod, body)).status);
+    }
+    expect(run).toHaveBeenCalledTimes(2);
   });
 
   it("the write token also works for GET (one token is enough), the read token still does", async () => {

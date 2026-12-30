@@ -14,7 +14,7 @@ type Ctx = { params: Promise<{ id: string }> };
 // same change as the campaign builder's save (applyCampaignStatus). The admin UI
 // records no acting user on a campaign, so the actor is only in the audit log line.
 // → 200 { campaign } (the summary of GET /api/agent/preorders/campaigns/:id).
-export const POST = agentWriteRoute<Ctx>(async (w, { params }) => {
+export const POST = agentWriteRoute<Ctx>("PATCH /api/admin/preorder/campaigns/[id]", async (w, { params }) => {
   const { id } = await params;
   w.target = id;
   const { status, deadline } = w.body;

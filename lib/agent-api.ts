@@ -15,12 +15,14 @@ import "server-only";
 //          carries `actor: {sub, name, email?}`, the staff member who asked for and
 //          approved the change in the agent app; it is recorded as
 //          "<name> (T4A agent)" where the admin UI records its acting user, and one
-//          log line per write names the route, target and actor sub.
+//          log line per write names the route, target and actor sub. That person must have
+//          an account that isn't blocked, and the role the page for this change needs.
 // Every response is `Cache-Control: no-store`. Responses never carry secrets: no
 // campaign `shareToken`, no tokens / keys, no impersonation state.
 
 import { createHash, timingSafeEqual } from "crypto";
 import { NextResponse } from "next/server";
+import { agentPerson } from "@/lib/agent-identity";
 
 const NO_STORE = { "Cache-Control": "no-store" };
 
@@ -133,10 +135,12 @@ export type AgentWrite = {
 };
 
 // Wrap a POST handler: write-token auth, JSON object body with a valid `actor`
-// (400 otherwise), then the handler. Logs one line per write with the route, the
+// (400 otherwise), that the actor may call `page` (the admin page's own API route for the
+// same change, "METHOD /api/…"; 403 otherwise), then the handler. Logs one line per write with the route, the
 // target, the actor sub and the response status. An unexpected throw becomes a 500
 // `{error}` (no stack), still no-store.
 export function agentWriteRoute<Ctx = unknown>(
+  page: `${"POST" | "PUT" | "PATCH" | "DELETE"} /api/${string}`,
   handler: (w: AgentWrite, ctx: Ctx, req: Request) => Promise<NextResponse>,
 ): (req: Request, ctx: Ctx) => Promise<NextResponse> {
   return async (req, ctx) => {
@@ -150,7 +154,9 @@ export function agentWriteRoute<Ctx = unknown>(
     const w: AgentWrite = { body: body as Record<string, unknown>, actor: parsed.actor, target: null };
     let res: NextResponse;
     try {
-      res = await handler(w, ctx, req);
+      const [method, path] = page.split(" ");
+      const who = await agentPerson(w.actor, path, method);
+      res = "error" in who ? agentError(who.error, who.status) : await handler(w, ctx, req);
     } catch (err) {
       console.error(`POST ${route} failed:`, err);
       res = agentError("internal error", 500);

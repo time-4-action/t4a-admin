@@ -10,7 +10,7 @@ export const dynamic = "force-dynamic";
 // refused (409) once the customer has a preorder in the campaign. The access grant
 // records no acting user in the UI either, so the actor is in the audit log line.
 // → 200 { campaignId, partnerMkId, access: boolean }
-export const POST = agentWriteRoute(async (w) => {
+export const POST = agentWriteRoute("POST /api/admin/preorder/campaigns/[id]/customers/[partnerMkId]/access", async (w) => {
   const { campaignId, partnerMkId, grant } = w.body;
   const details: string[] = [];
   if (typeof campaignId !== "string" || !campaignId.trim()) details.push("campaignId is required");
