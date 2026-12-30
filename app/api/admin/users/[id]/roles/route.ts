@@ -5,6 +5,7 @@ import { isDevRole } from "@/lib/ai-role";
 import { isSuperAdmin, isPrivilegedRoleName } from "@/lib/access";
 import { getCurrentUserId } from "@/lib/current-user";
 import { refuse, requireSection } from "@/lib/route-guard";
+import { keepSuperAdmin } from "@/lib/super-admins";
 import { NextRequest, NextResponse } from "next/server";
 
 const isIdList = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string" && x !== "");
@@ -79,12 +80,13 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     );
   }
 
-  if (safeAssign.length) {
-    await mgmt.users.roles.assign(userId, { roles: safeAssign });
-  }
-  if (safeRemove.length) {
-    await mgmt.users.roles.delete(userId, { roles: safeRemove });
-  }
+  const save = async (signal?: AbortSignal) => {
+    if (safeAssign.length) await mgmt.users.roles.assign(userId, { roles: safeAssign }, { abortSignal: signal });
+    if (safeRemove.length) await mgmt.users.roles.delete(userId, { roles: safeRemove }, { abortSignal: signal });
+    return null;
+  };
+  const refused = safeRemove.some((rid) => adminRoleIds.has(rid)) ? await keepSuperAdmin(userId, save) : await save();
+  if (refused) return refused;
   if (safeAssign.length || safeRemove.length) invalidateAuth0Cache();
   return NextResponse.json({ ok: true });
 }

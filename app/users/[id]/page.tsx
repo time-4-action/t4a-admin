@@ -1,7 +1,7 @@
 import { chatOrNull, countConversations, listLimits, listUsage } from "@/lib/chat-db";
 import { ChatUnavailableNotice } from "@/components/chat-unavailable";
 import { getMgmtClient } from "@/lib/mgmt";
-import { getCurrentRoles } from "@/lib/current-user";
+import { getCurrentRoles, getCurrentUserId } from "@/lib/current-user";
 import { canSee } from "@/lib/access";
 import { canImpersonateUser } from "@/lib/portal-impersonation";
 import { isDevRole, isAiRole } from "@/lib/ai-role";
@@ -34,12 +34,13 @@ export default async function UserDetailPage({ params }: { params: Promise<{ id:
   const id = decodeURIComponent(rawId);
   const mgmt = getMgmtClient();
 
-  const [auth0User, chat, userRolesRes, allRolesRes, viewerRoles] = await Promise.all([
+  const [auth0User, chat, userRolesRes, allRolesRes, viewerRoles, viewerId] = await Promise.all([
     mgmt.users.get(id),
     chatOrNull(Promise.all([listUsage(id), listLimits(id), countConversations({ userId: id })])),
     mgmt.users.roles.list(id),
     mgmt.roles.list(),
     getCurrentRoles(),
+    getCurrentUserId(),
   ]);
   const [usageDocs, [limitDoc], convCount] = chat ?? [[], [], 0];
   // "View portal as this user" is super-admin only (the API enforces it too).
@@ -164,6 +165,7 @@ export default async function UserDetailPage({ params }: { params: Promise<{ id:
             currentRoles={currentRoles}
             canViewAs={canViewAs}
             canAssign={canSee(viewerRoles, "access")}
+            isSelf={viewerId === id}
           />
         </aside>
       </div>

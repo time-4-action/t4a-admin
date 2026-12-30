@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { isAiRole, isDevRole } from "@/lib/ai-role";
+import { isSuperAdmin } from "@/lib/access";
 import {
   Trash2, Bot, ShieldCheck, ShieldAlert, AlertTriangle, Plus,
   Settings2, Loader2, Check, X, Search,
@@ -362,15 +363,17 @@ export default function RolesPage() {
                       >
                         <Settings2 className="w-3.5 h-3.5" />
                       </Button>
-                      <Button
-                        size="sm" variant="ghost"
-                        className="h-7 w-7 p-0 text-muted-foreground hover:text-destructive hover:bg-destructive/8"
-                        onClick={() => setDeleteTarget(role)}
-                        disabled={deleting === role.id}
-                        title="Delete"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </Button>
+                      {!isSuperAdmin([role.name]) && (
+                        <Button
+                          size="sm" variant="ghost"
+                          className="h-7 w-7 p-0 text-muted-foreground hover:text-destructive hover:bg-destructive/8"
+                          onClick={() => setDeleteTarget(role)}
+                          disabled={deleting === role.id}
+                          title="Delete"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </Button>
+                      )}
                     </div>
                   </div>
                 );

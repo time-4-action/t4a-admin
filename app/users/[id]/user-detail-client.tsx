@@ -439,6 +439,7 @@ export function UserDetailSidebar({
   currentRoles,
   canViewAs = false,
   canAssign = false,
+  isSelf = false,
 }: {
   user: { id: string; name: string; email: string; picture?: string; limit: LimitDoc };
   allRoles: Role[];
@@ -447,6 +448,8 @@ export function UserDetailSidebar({
   canViewAs?: boolean;
   // Holders of the Access section: shows the "Access" card.
   canAssign?: boolean;
+  // Nobody deletes their own account (the API refuses it too).
+  isSelf?: boolean;
 }) {
   const router = useRouter();
   const { currency, toDisplay, toUsd } = useCurrency();
@@ -790,7 +793,7 @@ export function UserDetailSidebar({
       )}
 
       {/* ── Danger Zone ──────────────────────────────────────────────────── */}
-      <SidebarCard icon={Lock} title="Danger Zone">
+      {!isSelf && <SidebarCard icon={Lock} title="Danger Zone">
         {!deleteExpanded ? (
           <button
             onClick={() => setDeleteExpanded(true)}
@@ -840,7 +843,7 @@ export function UserDetailSidebar({
             </div>
           </div>
         )}
-      </SidebarCard>
+      </SidebarCard>}
 
     </div>
   );
