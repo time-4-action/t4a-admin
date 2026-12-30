@@ -4,14 +4,17 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Loader2 } from "lucide-react";
+import { EmailChangeNote } from "@/components/email-change-note";
 
 interface EditUserDialogProps {
   user: { id: string; name: string; email: string; picture?: string };
+  isSelf: boolean;
+  endsLogins: boolean;
   onClose: () => void;
   onSaved: () => void;
 }
 
-export default function EditUserDialog({ user, onClose, onSaved }: EditUserDialogProps) {
+export default function EditUserDialog({ user, isSelf, endsLogins, onClose, onSaved }: EditUserDialogProps) {
   const [name, setName] = useState(user.name);
   const [email, setEmail] = useState(user.email);
   const [pictureUrl, setPictureUrl] = useState(user.picture ?? "");
@@ -53,7 +56,8 @@ export default function EditUserDialog({ user, onClose, onSaved }: EditUserDialo
           </div>
           <div>
             <label className="text-sm font-medium">Email</label>
-            <Input className="mt-1.5" type="email" value={email} onChange={(e) => setEmail(e.target.value)} />
+            <Input className="mt-1.5" type="email" value={email} onChange={(e) => setEmail(e.target.value)} disabled={isSelf} />
+            <EmailChangeNote isSelf={isSelf} endsLogins={endsLogins} />
           </div>
           <div>
             <label className="text-sm font-medium">Avatar URL</label>

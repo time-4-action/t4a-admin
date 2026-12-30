@@ -69,7 +69,7 @@ All routes except `/forbidden` and `/unauthorized` are protected by `middleware.
 **The login check** (`lib/login-check.ts`, called in `lib/proxy.ts` right after the session is read). The session cookie
 keeps the email and roles from the login, so with our own login service the middleware asks it once a minute per login
 whether they still hold: no → back to the login (an API gets 401), no answer and none in the last 10 minutes → 503,
-never a redirect. With an `AUTH0_DOMAIN` ending in `.auth0.com` it does nothing. The middleware runs on Edge: only web
+never a redirect. One failed answer is asked again after 0.2 s before anyone is refused. With an `AUTH0_DOMAIN` ending in `.auth0.com` it does nothing. The middleware runs on Edge: only web
 standards in that file.
 
 **Changes to an admin or an admin role** carry the super admin's own login (`actingHeaders(auth0)` from
@@ -86,7 +86,8 @@ Creating a user emails nobody (`verify_email: false`). The New User page has a t
 **Blocking** (`PATCH /api/admin/users/[id]` with `{ blocked }`) is a super admin's, never for oneself. The list and the
 user page get `blocked` only for people the viewer may block. With our own login service the block ends the logins of
 now, with Auth0 it only refuses the next one: the user page says which. Deleting offers it first
-(`components/delete-user-info.tsx`).
+(`components/delete-user-info.tsx`). Nobody changes their own email: with our own login service a new address ends every
+login of the person until they confirm it with a code (`components/email-change-note.tsx`).
 
 > **Note:** Auth0's `users.create` requires a `username` field for Username-Password-Authentication connections. Omitting it causes a 400 "Missing required property: username" error. Our own login service has no usernames, so the New User form asks for one only with Auth0.
 
@@ -1242,7 +1243,9 @@ lists). Tokens are compared in constant time (`lib/agent-api.ts`):
 - **GET** (`agentRoute()`): `Authorization: Bearer $AGENT_READ_TOKEN` **or**
   `$AGENT_WRITE_TOKEN`; neither configured → 503, missing / wrong → 401.
 - **POST** (`agentWriteRoute()`): **only** `$AGENT_WRITE_TOKEN` (the read token →
-  401); unset → 503.
+  401); unset → 503. Its first argument names the admin page's own route for the same
+  change: the actor must have an account that isn't blocked and the role that route
+  needs (`agentPerson`, `lib/agent-identity.ts`, the bridge's check), else 403.
 
 Every response is `Cache-Control: no-store`.
 

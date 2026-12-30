@@ -229,7 +229,7 @@ export const BRIDGE_ROUTES: BridgeRoute[] = [
     PATCH: "Give and take roles: { assign?: [roleId], remove?: [roleId] }. Needs the Access section;\nadmin roles, and giving oneself a role, need a super admin.",
   } },
   { pattern: "/api/admin/users/[id]", mod: r42 as unknown as BridgeRoute["mod"], header: "", methods: {
-    PATCH: "Change a user: { name?, email?, picture? }, and for a super admin also { password?,\nblocked? }. A blocked person can't log in and keeps everything; nobody blocks themselves,\nand nobody is emailed. The email of someone with an admin role is a super admin's to change.",
+    PATCH: "Change a user: { name?, email?, picture? }, and for a super admin also { password?,\nblocked? }. A blocked person can't log in and keeps everything; nobody blocks themselves,\nand nobody is emailed. The email of someone with an admin role is a super admin's to change,\none's own is somebody else's: with our own login service a new address ends every login.",
     DELETE: "Delete a user, with { purge: true } their AI usage, limit and conversations too.\nSomeone with an admin role can only be deleted by a super admin, nobody can delete themselves,\nand the last super admin stays.",
   } },
   { pattern: "/api/admin/users/[id]/send-password-reset", mod: r43 as unknown as BridgeRoute["mod"], header: "", methods: {

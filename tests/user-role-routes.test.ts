@@ -16,8 +16,9 @@ const h = vi.hoisted(() => ({
   sent: [] as (Record<string, string> | undefined)[],
   // What the management API answers to the next changes instead of doing them.
   refusal: null as { status: number; body: { message: string; errorCode?: string } } | null,
-  // The login check: true or false is the service's answer, a number is an error status.
+  // The login check: true or false is the service's answer, a number is an error status. `hiccups`: the next so many fail.
   active: true as boolean | number,
+  hiccups: 0,
   checks: 0,
   renewed: 0,
   sid: "",
@@ -104,6 +105,7 @@ import { invalidateAuth0Cache } from "@/lib/auth0-cache";
 import { clearDb, startDb, stopDb } from "./helpers/db";
 import { seedConversation, seedLimit, seedUsage } from "./helpers/seed";
 import * as bridge from "@/app/api/agent/admin/route";
+import * as me from "@/app/api/admin/me/route";
 
 /** What the browser's session cookie holds, from a login `age` seconds ago. Each has its own ID token. */
 let logins = 0;
@@ -142,6 +144,7 @@ beforeAll(async () => {
     if (pathname === "/oauth/token") return Response.json({ access_token: "t", expires_in: 3600 });
     if (pathname === "/api/auth/session-check") {
       h.checks++;
+      if (h.hiccups-- > 0) return new Response(null, { status: 502 });
       return typeof h.active === "number" ? new Response(null, { status: h.active }) : Response.json({ active: h.active });
     }
     if (pathname.startsWith("/api/v2/") || pathname === "/dbconnections/change_password") {
@@ -168,6 +171,7 @@ beforeEach(async () => {
   h.calls.length = h.sent.length = h.checks = h.renewed = 0;
   h.refusal = null;
   h.active = true;
+  h.hiccups = 0;
   h.down = false;
   h.users.clear();
   h.held.clear();
@@ -321,10 +325,12 @@ describe.each([
       for (const r of ["user-admin", "access-admin"]) expect(new Set(Object.values(await list([r]))), r).toEqual(new Set([undefined]));
     });
 
-    it("one's own account is no exception", async () => {
-      person("me", "user-admin");
-      expect((await call(["user-admin"], "PATCH", ME, { email: "other@example.com" })).status).toBe(403);
+    it.each([["user-admin"], ["admin"]])("nobody changes their own email (%s), the rest of the form is saved", async (r) => {
+      person("me", r);
+      expect(await call([r], "PATCH", ME, { name: "x", email: "other@example.com" })).toEqual({ status: 403, body: { error: "You can't change your own email. Another super admin has to do it." } });
       expect(changed()).toBe(0);
+      expect((await call([r], "PATCH", ME, { name: "x", email: "me@example.com" })).status).toBe(200);
+      expect(h.calls).toEqual(['PATCH /api/v2/users/auth0|me {"name":"x"}']);
     });
 
     it("the reset email goes to the address on record", async () => {
@@ -537,6 +543,12 @@ describe("the super admin's login goes along with a change", () => {
   });
 });
 
+it.each(["Auth0", "login service"] as const)("%s: the page learns who is signed in and whether a new email ends their login", async (login) => {
+  useLogin(login);
+  h.session = loginSession(["user-admin"], 0);
+  expect(await (await me.GET()).json()).toEqual({ id: "auth0|me", endsLogins: login !== "Auth0" });
+});
+
 describe("what the login service refuses reaches the page", () => {
   beforeAll(() => useLogin("login service"));
   it("a new user it does not accept", async () => {
@@ -597,12 +609,23 @@ describe("a login that no longer counts", () => {
     expect(h.checks).toBe(1);
   });
 
+  it("one failed answer is asked again, and nobody is refused for it", async () => {
+    h.hiccups = 1;
+    expect((await open("/users")).headers.get("x-middleware-next")).toBe("1");
+    expect(h.checks).toBe(2);
+    // Someone who logged in just now and was never checked before.
+    h.session = loginSession(["admin"], 0);
+    expect((await open("/users")).headers.get("x-middleware-next")).toBe("1");
+    expect(h.checks).toBe(3);
+  });
+
   it("no answer: an error page, never a redirect", async () => {
     h.active = 500;
     for (const path of ["/users", U]) {
       const res = await open(path);
       expect([res.status, res.headers.get("location"), res.headers.get("retry-after")], path).toEqual([503, null, "10"]);
     }
+    expect(h.checks).toBe(2); // twice for the first request, then a pause
   });
 });
 

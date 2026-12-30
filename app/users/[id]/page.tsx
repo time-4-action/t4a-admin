@@ -171,7 +171,7 @@ export default async function UserDetailPage({ params, searchParams }: { params:
             canViewAs={canViewAs}
             canAssign={canSee(viewerRoles, "access")}
             blocked={blocked}
-            blockEndsLogins={loginServiceHost() !== null}
+            endsLogins={loginServiceHost() !== null}
             askBlock={(await searchParams).block === "1"}
             isSelf={viewerId === id}
           />

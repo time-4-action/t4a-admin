@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { ViewAsUserButton } from "@/components/view-as-customer-button";
 import { DeleteUserInfo } from "@/components/delete-user-info";
+import { EmailChangeNote } from "@/components/email-change-note";
 import { cn } from "@/lib/utils";
 import { Skeleton, SkeletonLine, stagger } from "@/components/ui/skeleton";
 import {
@@ -441,7 +442,7 @@ export function UserDetailSidebar({
   canViewAs = false,
   canAssign = false,
   blocked,
-  blockEndsLogins = false,
+  endsLogins = false,
   askBlock = false,
   isSelf = false,
 }: {
@@ -454,11 +455,11 @@ export function UserDetailSidebar({
   canAssign?: boolean;
   // Undefined: the viewer may not block this user.
   blocked?: boolean;
-  // Our own login service: a block also ends the logins of now. Auth0 only refuses the next one.
-  blockEndsLogins?: boolean;
+  // Our own login service: a block or a new email also ends the logins of now. Auth0 only acts at the next one.
+  endsLogins?: boolean;
   // Opened to block (from the delete dialog of the list): show the confirmation.
   askBlock?: boolean;
-  // Nobody deletes their own account (the API refuses it too).
+  // Nobody deletes their own account or changes their own email (the API refuses it too).
   isSelf?: boolean;
 }) {
   const router = useRouter();
@@ -654,7 +655,8 @@ export function UserDetailSidebar({
           </div>
           <div className="space-y-1.5">
             <label className="text-[11px] font-medium text-muted-foreground">Email</label>
-            <Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} className="h-8 text-[13px]" />
+            <Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} disabled={isSelf} className="h-8 text-[13px]" />
+            <EmailChangeNote isSelf={isSelf} endsLogins={endsLogins} />
           </div>
           <div className="space-y-1.5">
             <label className="text-[11px] font-medium text-muted-foreground">Avatar URL</label>
@@ -846,7 +848,7 @@ export function UserDetailSidebar({
                   <span className="font-semibold">{blocked ? "Unblock" : "Block"} {user.name}?</span>{" "}
                   {blocked
                     ? "They can log in again, with the same password and the same access."
-                    : blockEndsLogins
+                    : endsLogins
                       ? "They are logged out of every app within about a minute and can\u2019t log in until you unblock them. Their access and data stay."
                       : "They can\u2019t log in until you unblock them. Where they are logged in now, they stay in until the next login. Their access and data stay."}{" "}
                   No email is sent.
