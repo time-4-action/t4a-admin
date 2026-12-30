@@ -86,6 +86,7 @@ export type SubmitResult =
 // existing draft by id, or the partner's place in the campaign for a new one. Null when
 // that row is not a draft (any more), or not the one the page knows — nothing was written
 // then. What this form wrote itself is never news to it: its answer may have been lost.
+// Compared in milliseconds: a page knows no more, and now() in SQL sets microseconds.
 type Slot = { id: string } | { campaignId: string; partnerMkId: string; seq: number };
 
 async function writeDraft(slot: Slot, set: Partial<IPreorderSubmission>, submitAt: Date | null, known: KnownState | null | undefined): Promise<IPreorderSubmission | null> {
@@ -93,8 +94,8 @@ async function writeDraft(slot: Slot, set: Partial<IPreorderSubmission>, submitA
     const writable = tx`preorder_submissions.status = 'draft' ${
       known === undefined
         ? tx``
-        : tx`AND preorder_submissions.submitted_at IS NOT DISTINCT FROM ${known?.submittedAt ?? null}::timestamptz
-             AND (preorder_submissions.form_key = ${set.formKey ?? null}::text OR preorder_submissions.updated_at = ${known?.updatedAt ?? null}::timestamptz)`
+        : tx`AND date_trunc('milliseconds', preorder_submissions.submitted_at) IS NOT DISTINCT FROM ${known?.submittedAt ?? null}::timestamptz
+             AND (preorder_submissions.form_key = ${set.formKey ?? null}::text OR date_trunc('milliseconds', preorder_submissions.updated_at) = ${known?.updatedAt ?? null}::timestamptz)`
     }`;
     const now = new Date();
     const values = { ...submissions.columns(tx, submissions.cast(set)), updatedAt: now };

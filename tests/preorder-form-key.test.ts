@@ -8,6 +8,7 @@ vi.mock("@/lib/portal", () => ({ resolvePortalAccount: async () => ({ partner: h
 import { startDb, stopDb, clearDb, count, create, find, patchRow } from "./helpers/db";
 import { MkFake } from "./helpers/mk-fake";
 import { baseCampaign, vatConfig } from "./helpers/fixtures";
+import { getSql } from "@/lib/db";
 import { saveOrSubmitPreorder, type KnownState } from "@/lib/preorder-submit";
 import { campaigns, type IPreorderCampaign } from "@/models/preorder-campaign";
 import { submissions, type IPreorderSubmission } from "@/models/preorder-submission";
@@ -163,6 +164,13 @@ describe("a page that knows an older state of the preorder", () => {
     if (changed) await send(B, { s1: 9 }, { action: "save", submissionId, known: known(await only()) });
     expect(await send(A, { s1: 2 }, { submissionId, known: seen })).toMatchObject({ ok: false, error: "outdated", doc: { status: "draft" } });
     expect([await only(), mk.creates.length]).toMatchObject([{ submitRevision: 1, lines: [{ qty: changed ? 9 : 2 }] }, 1]);
+  });
+
+  it.each(["save", "submit"] as const)("%s: times set by hand in SQL, with microseconds, do not block it", async (action) => {
+    await send(A, { s1: 1 }, { action: "save", known: null });
+    const { _id } = await only();
+    await getSql()`UPDATE preorder_submissions SET updated_at = '2026-11-02 10:00:00.123456Z', submitted_at = '2026-11-01 10:00:00.654321Z' WHERE id = ${_id}`;
+    expect(await send(B, { s1: 2 }, { action, submissionId: _id, known: known(await only()) })).toMatchObject({ ok: true, doc: { lines: [{ qty: 2 }] } });
   });
 
   it("two new forms at once: one draft, the other page is told", async () => {
