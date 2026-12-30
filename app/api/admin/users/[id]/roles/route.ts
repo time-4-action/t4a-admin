@@ -83,10 +83,10 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
   }
 
   if (safeAssign.length || safeRemove.length) {
-    const save = async () => {
+    const save = async (abortSignal?: AbortSignal) => {
       const headers = await actingHeaders(auth0);
-      if (safeAssign.length) await mgmt.users.roles.assign(userId, { roles: safeAssign }, { headers });
-      if (safeRemove.length) await mgmt.users.roles.delete(userId, { roles: safeRemove }, { headers });
+      if (safeAssign.length) await mgmt.users.roles.assign(userId, { roles: safeAssign }, { headers, abortSignal });
+      if (safeRemove.length) await mgmt.users.roles.delete(userId, { roles: safeRemove }, { headers, abortSignal });
       return null;
     };
     try {

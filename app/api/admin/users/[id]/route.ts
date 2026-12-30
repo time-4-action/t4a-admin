@@ -67,19 +67,20 @@ export async function PATCH(req: NextRequest) {
 
   if (payload.blocked !== true) return save(userId, payload);
   try {
-    return await keepSuperAdmin(userId, () => save(userId, payload));
+    return await keepSuperAdmin(userId, (signal) => save(userId, payload, signal));
   } catch (err) {
     return auth0Failure(err, "Failed to update");
   }
 }
 
-async function save(userId: string, payload: object): Promise<NextResponse> {
+async function save(userId: string, payload: object, signal?: AbortSignal): Promise<NextResponse> {
   const domain = process.env.AUTH0_ISSUER_BASE_URL!;
   const token = await getMgmtToken();
   const res = await fetch(`${domain}/api/v2/users/${encodeURIComponent(userId)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...(await actingHeaders(auth0)) },
     body: JSON.stringify(payload),
+    signal,
   });
 
   if (!res.ok) {
@@ -122,8 +123,8 @@ export async function DELETE(req: NextRequest) {
   }
 
   try {
-    const refused = await keepSuperAdmin(userId, async () => {
-      await getMgmtClient().users.delete(userId, { headers: await actingHeaders(auth0) });
+    const refused = await keepSuperAdmin(userId, async (abortSignal) => {
+      await getMgmtClient().users.delete(userId, { headers: await actingHeaders(auth0), abortSignal });
       return null;
     });
     if (refused) return refused;
