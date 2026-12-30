@@ -80,9 +80,9 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     );
   }
 
-  const save = async () => {
-    if (safeAssign.length) await mgmt.users.roles.assign(userId, { roles: safeAssign });
-    if (safeRemove.length) await mgmt.users.roles.delete(userId, { roles: safeRemove });
+  const save = async (signal?: AbortSignal) => {
+    if (safeAssign.length) await mgmt.users.roles.assign(userId, { roles: safeAssign }, { abortSignal: signal });
+    if (safeRemove.length) await mgmt.users.roles.delete(userId, { roles: safeRemove }, { abortSignal: signal });
     return null;
   };
   const refused = safeRemove.some((rid) => adminRoleIds.has(rid)) ? await keepSuperAdmin(userId, save) : await save();

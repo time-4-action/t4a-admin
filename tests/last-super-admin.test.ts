@@ -1,6 +1,6 @@
 // Somebody always stays super admin. The routes run as the page and as the agent call them, against
 // people and roles in memory that really change.
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
 const h = await vi.hoisted(async () => ({
@@ -9,6 +9,8 @@ const h = await vi.hoisted(async () => ({
   users: new Map<string, { user_id: string; blocked?: boolean }>(),
   roles: new Map<string, string>(),
   held: new Map<string, Set<string>>(), // role id -> user ids
+  odd: {} as { roles?: unknown[]; holders?: unknown[]; person?: unknown }, // answers 200 that say nothing useful
+  stuck: null as { at: "check" | "change"; until: Promise<void> } | null, // no answer until then
 }));
 
 vi.mock("@auth0/nextjs-auth0/server", () => ({
@@ -24,25 +26,26 @@ vi.mock("next/headers", () => ({ cookies: async () => ({ get: () => undefined })
 vi.mock("@/lib/mgmt", () => {
   // Every answer takes a moment, so two requests at once really overlap.
   const later = async <T,>(f: () => T) => { await new Promise((r) => setTimeout(r, 5)); return f(); };
+  const wait = async (at: "check" | "change") => { if (h.stuck?.at === at) await h.stuck.until; };
   const page = <T,>(data: T[]) => ({ data, async *[Symbol.asyncIterator]() { yield* data; } });
   const rolesOf = (id: string) => [...h.roles].filter(([r]) => h.held.get(r)?.has(id)).map(([r, name]) => ({ id: r, name }));
   return {
     getMgmtClient: () => ({
       users: {
-        get: (id: string) => later(() => h.users.get(id) ?? (() => { throw Object.assign(new Error("not found"), { statusCode: 404 }); })()),
-        delete: (id: string) => later(() => { h.users.delete(id); for (const s of h.held.values()) s.delete(id); }),
+        get: (id: string) => later(() => ("person" in h.odd ? h.odd.person as never : h.users.get(id)) ?? (() => { throw Object.assign(new Error("not found"), { statusCode: 404 }); })()),
+        delete: async (id: string) => { await wait("change"); return later(() => { h.users.delete(id); for (const s of h.held.values()) s.delete(id); }); },
         roles: {
           list: (id: string) => later(() => page(rolesOf(id))),
           assign: (id: string, b: { roles: string[] }) => later(() => b.roles.forEach((r) => h.held.set(r, (h.held.get(r) ?? new Set()).add(id)))),
-          delete: (id: string, b: { roles: string[] }) => later(() => b.roles.forEach((r) => h.held.get(r)?.delete(id))),
+          delete: async (id: string, b: { roles: string[] }) => { await wait("change"); return later(() => b.roles.forEach((r) => h.held.get(r)?.delete(id))); },
         },
       },
       roles: {
-        list: () => later(() => page([...h.roles].map(([id, name]) => ({ id, name })))),
+        list: () => later(() => page((h.odd.roles as never[]) ?? [...h.roles].map(([id, name]) => ({ id, name })))),
         get: (id: string) => later(() => ({ id, name: h.roles.get(id) })),
         update: (id: string, r: { name?: string }) => later(() => { if (r.name) h.roles.set(id, r.name); return { id, name: h.roles.get(id) }; }),
         delete: (id: string) => later(() => void h.roles.delete(id)),
-        users: { list: (id: string) => later(() => page([...(h.held.get(id) ?? [])].map((u) => ({ user_id: u })))) },
+        users: { list: async (id: string) => { await wait("check"); return later(() => page((h.odd.holders as never[]) ?? [...(h.held.get(id) ?? [])].map((u) => ({ user_id: u })))); } },
       },
     }),
   };
@@ -85,6 +88,8 @@ beforeAll(() => {
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
     await new Promise((r) => setTimeout(r, 5));
     if (url.endsWith("/oauth/token")) return Response.json({ access_token: "t", expires_in: 3600 });
+    if (h.stuck?.at === "change") await h.stuck.until;
+    init?.signal?.throwIfAborted();
     Object.assign(h.users.get(decodeURIComponent(url.split("/").at(-1)!))!, JSON.parse(String(init?.body)));
     return Response.json({});
   });
@@ -95,6 +100,11 @@ afterAll(() => {
 });
 beforeEach(() => {
   invalidateAuth0Cache();
+  h.odd = {};
+  h.stuck = null;
+  const kept = globalThis as unknown as { _superAdminChange?: unknown; _superAdminsInDoubt?: Map<string, number> };
+  delete kept._superAdminChange; // so one that hangs fails alone
+  kept._superAdminsInDoubt?.clear();
   h.users.clear();
   for (const id of ["ana", "bor", "plain"]) h.users.set(`auth0|${id}`, { user_id: `auth0|${id}` });
   h.roles = new Map([["r-admin", "admin"], ["r-export", "export"]]);
@@ -139,6 +149,61 @@ describe.each([["the page", page], ["the agent", agent]] as [string, Call][])("t
     const both = await Promise.all([call("auth0|ana", method, user("bor") + below, body), call("auth0|bor", method, user("ana") + below, body)]);
     expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
     expect(superAdmins()).toHaveLength(1);
+  });
+
+  it.each(WAYS)("%s: refused when the answers don't say who is super admin", async (_what, method, below, body) => {
+    const way = () => call("auth0|ana", method, user("bor") + below, body);
+    // {} and broken JSON reach us from the client as an empty list.
+    h.odd = { holders: [] };
+    expect(await way()).toEqual({ status: 500, body: { error: "Could not find out who is super admin. Nothing was changed. Try again in a moment." } });
+    // The other holder counts only when the answer is about them.
+    for (const person of [{}, { ok: false, error: { reason: "non-json" } }, { user_id: "auth0|plain" }]) {
+      h.odd = { person };
+      expect(await way(), JSON.stringify(person)).toEqual(LAST);
+    }
+    expect(superAdmins()).toEqual(["auth0|ana", "auth0|bor"]);
+    h.odd = {};
+    expect((await way()).status).toBe(200);
+  });
+
+  describe("no answer", () => {
+    beforeEach(() => void vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] }));
+    afterEach(() => void vi.useRealTimers());
+    function stick(at: "check" | "change") {
+      let answer!: () => void;
+      h.stuck = { at, until: new Promise((r) => (answer = r)) };
+      return answer;
+    }
+
+    it.each(WAYS)("%s: refused after 10 s, the next one runs, a late answer changes nothing", async (_what, method, below, body) => {
+      const answer = stick("check");
+      const first = call("auth0|ana", method, user("bor") + below, body);
+      await vi.advanceTimersByTimeAsync(1_000);
+      h.stuck = null;
+      const next = call("auth0|ana", "DELETE", user("plain"));
+      await vi.advanceTimersByTimeAsync(9_500);
+      expect(await Promise.race([first, "waiting"])).toEqual({ status: 500, body: { error: "The login service did not answer in time. Nothing was changed. Try again in a moment." } });
+      expect((await next).status).toBe(200);
+      expect(h.users.has("auth0|plain")).toBe(false);
+      answer();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(superAdmins()).toEqual(["auth0|ana", "auth0|bor"]);
+    });
+
+    it.each(WAYS)("%s: sent but not answered: may still happen, so the other one stays", async (_what, method, below, body) => {
+      stick("change");
+      const first = call("auth0|ana", method, user("bor") + below, body);
+      await vi.advanceTimersByTimeAsync(10_500);
+      expect(await Promise.race([first, "waiting"])).toEqual({ status: 500, body: { error: expect.stringContaining("may still have been made") } });
+      h.stuck = null;
+      const other = call("auth0|bor", method, user("ana") + below, body);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(await other).toEqual(LAST);
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      const later = call("auth0|bor", method, user("ana") + below, body);
+      await vi.advanceTimersByTimeAsync(500);
+      expect((await later).status).toBe(200);
+    });
   });
 
   it("everyone else is deleted and blocked as before", async () => {
