@@ -1,10 +1,10 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { startMongo, stopMongo, clearMongo } from "./helpers/mongo";
+import { startDb, stopDb, clearDb, count, create, get, patchRow } from "./helpers/db";
 import { MkFake, personPartner } from "./helpers/mk-fake";
 import { baseCampaign, vatConfig } from "./helpers/fixtures";
 import { saveVatSettings } from "@/lib/vat-settings";
-import { PreorderCampaign, type IPreorderCampaign } from "@/models/preorder-campaign";
-import { PreorderSubmission } from "@/models/preorder-submission";
+import { campaigns, editCampaign, type IPreorderCampaign } from "@/models/preorder-campaign";
+import { submissions } from "@/models/preorder-submission";
 import { saveOrSubmitPreorder, repriceSubmission } from "@/lib/preorder-submit";
 import { detachSalesOrder, publishResult, readSubmissionOrder, registerSalesOrder } from "@/lib/preorder-mk";
 import { loadEffectiveCampaignForPartner, toPortalCampaignView, toPortalSubmissionView, toSubmissionView } from "@/lib/preorder";
@@ -15,7 +15,7 @@ const partner = { mkId: "p1", name: "Surf Shop X", email: "shop@example.com", mk
 
 async function makeCampaign(over: Parameters<typeof baseCampaign>[0] = {}): Promise<IPreorderCampaign> {
   const c = baseCampaign(over);
-  return PreorderCampaign.create({
+  return create(campaigns, {
     title: c.title,
     season: c.season,
     currency: c.currency,
@@ -53,10 +53,10 @@ function submit(
   });
 }
 
-beforeAll(startMongo);
-afterAll(stopMongo);
+beforeAll(startDb);
+afterAll(stopDb);
 beforeEach(async () => {
-  await clearMongo();
+  await clearDb();
   invalidateAuth0Cache();
 });
 
@@ -119,7 +119,7 @@ describe("submission → Metakocka order", () => {
     expect(errs).toHaveLength(1);
     expect(errs[0].ok === false && errs[0].error).toBe("locked");
     expect(mk.creates).toHaveLength(1);
-    expect(await PreorderSubmission.countDocuments()).toBe(1);
+    expect(await count(submissions)).toBe(1);
   });
 
   it("a second submit after success is rejected as locked; save on a locked doc too", async () => {
@@ -154,7 +154,7 @@ describe("submission → Metakocka order", () => {
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     expect(r.register?.state).toBe("failed");
-    const doc = (await PreorderSubmission.findById(r.doc._id).exec())!;
+    const doc = (await get(submissions, r.doc._id));
     expect(doc.status).toBe("submitted");
     expect(doc.lines).toHaveLength(1);
     expect(doc.snapshot?.lines).toHaveLength(1);
@@ -195,7 +195,7 @@ describe("submission → Metakocka order", () => {
     expect(r.register?.adopted).toBe(true);
     expect(mk.creates).toHaveLength(1);
     expect(mk.orders.size).toBe(1);
-    const doc = (await PreorderSubmission.findById(r.doc._id).exec())!;
+    const doc = (await get(submissions, r.doc._id));
     expect(doc.mkSalesOrder?.mkId).toBe("mk1");
   });
 
@@ -207,7 +207,7 @@ describe("submission → Metakocka order", () => {
     if (!r.ok) throw new Error("submit failed");
     expect(r.register?.state).toBe("failed");
     expect(mk.creates).toHaveLength(0);
-    const doc = (await PreorderSubmission.findById(r.doc._id).exec())!;
+    const doc = (await get(submissions, r.doc._id));
     expect(doc.mkOrder?.lastError).toContain("lookup inconclusive");
   });
 
@@ -217,12 +217,12 @@ describe("submission → Metakocka order", () => {
     const r = await submit(campaign, mk, { s1: 2 });
     if (!r.ok) throw new Error("submit failed");
     // Force the doc back into a pending state as if a registration were in flight.
-    await PreorderSubmission.updateOne({ _id: r.doc._id }, { $set: { "mkOrder.state": "pending", "mkOrder.lockedAt": new Date(), mkSalesOrder: null } });
+    await patchRow(submissions, r.doc._id, (d) => ({ mkOrder: { ...d.mkOrder!, state: "pending" as const, lockedAt: new Date() }, mkSalesOrder: null }));
     mk.orders.clear();
     const blocked = await registerSalesOrder(r.doc._id, { source: "customer" }, { port: mk });
     expect(blocked.state).toBe("pending");
     expect(mk.creates).toHaveLength(1);
-    await PreorderSubmission.updateOne({ _id: r.doc._id }, { $set: { "mkOrder.lockedAt": new Date(Date.now() - 10 * 60_000) } });
+    await patchRow(submissions, r.doc._id, (d) => ({ mkOrder: { ...d.mkOrder!, lockedAt: new Date(Date.now() - 10 * 60_000) } }));
     const took = await registerSalesOrder(r.doc._id, { source: "customer" }, { port: mk });
     expect(took.state).toBe("created");
     expect(mk.creates).toHaveLength(2);
@@ -316,7 +316,7 @@ describe("consumer (B2C) submissions — partner price + VAT on top", () => {
     const a = await saveOrSubmitPreorder({ campaignDoc: campaign, partner: noVat, quantities: { m1: 1 }, terms: undefined, action: "submit", actor: { source: "admin", email: "a" }, port: mk, vat: vatConfig });
     expect(a.ok === false && a.error).toBe("vat-missing");
     expect(mk.creates).toHaveLength(0);
-    expect(await PreorderSubmission.countDocuments({ status: "submitted" })).toBe(0);
+    expect(await count(submissions, { status: "submitted" })).toBe(0);
     const d = await saveOrSubmitPreorder({ campaignDoc: campaign, partner: noVat, quantities: { m1: 1 }, terms: undefined, action: "save", actor: { source: "customer" }, port: mk, vat: vatConfig });
     expect(d.ok && d.doc.status).toBe("draft");
     // A fallback rate unblocks it.
@@ -373,7 +373,7 @@ describe("consumer (B2C) submissions — partner price + VAT on top", () => {
     expect(d.ok && d.doc.lines.map((l) => l.rowId).sort()).toEqual(["m1", "s1"]);
   });
 
-  it("the global VAT table is read from Mongo when the caller passes none, and a later change never alters a registered order", async () => {
+  it("the global VAT table is read from the database when the caller passes none, and a later change never alters a registered order", async () => {
     await saveVatSettings({ rates: { SI: 22 }, fallbackRate: null, taxCodes: vatConfig.taxCodes }, "test");
     const campaign = await makeCampaign();
     const mk = new MkFake();
@@ -397,8 +397,7 @@ describe("a customer's quantities are never lost silently", () => {
     const d1 = await submit(campaign, mk, { s1: 2, m1: 5 }, "save");
     expect(d1.ok).toBe(true);
     // Admin hides m1 for this partner after the draft was saved.
-    campaign.customerRules = [{ partnerMkId: "p1", partnerName: "Surf Shop X", config: { hiddenIds: ["m1"] } }] as typeof campaign.customerRules;
-    await campaign.save();
+    await editCampaign(campaign, (c) => void (c.customerRules = [{ partnerMkId: "p1", partnerName: "Surf Shop X", config: { hiddenIds: ["m1"] } }]));
     const d2 = await submit(campaign, mk, { s1: 3, m1: 5 }, "save");
     expect(d2.ok).toBe(true);
     if (!d2.ok) return;
@@ -419,12 +418,11 @@ describe("a customer's quantities are never lost silently", () => {
     mk.mode = "fail";
     const r = await submit(campaign, mk, { s1: 1, m1: 2 });
     if (!r.ok) throw new Error("submit failed");
-    campaign.customerRules = [{ partnerMkId: "p1", partnerName: "Surf Shop X", config: { hiddenIds: ["m1"] } }] as typeof campaign.customerRules;
-    await campaign.save();
-    const rp = await repriceSubmission((await PreorderSubmission.findById(r.doc._id).exec())!, { partner: mk.partnerById });
+    await editCampaign(campaign, (c) => void (c.customerRules = [{ partnerMkId: "p1", partnerName: "Surf Shop X", config: { hiddenIds: ["m1"] } }]));
+    const rp = await repriceSubmission((await get(submissions, r.doc._id)), { partner: mk.partnerById });
     expect(rp.ok).toBe(false);
     expect(rp.ok === false && rp.message).toContain("SKU-m1");
-    const still = (await PreorderSubmission.findById(r.doc._id).exec())!;
+    const still = (await get(submissions, r.doc._id));
     expect(still.lines.map((l) => l.rowId).sort()).toEqual(["m1", "s1"]);
   });
 });
@@ -438,9 +436,9 @@ describe("re-pricing a submitted preorder", () => {
     const r = await submit(campaign, mk, { s1: 2, m1: 1 }, "submit", "customer", person);
     if (!r.ok) throw new Error("submit failed");
     // Simulate a legacy submission: no pricing block, no per-line VAT figures.
-    await PreorderSubmission.updateOne({ _id: r.doc._id }, { $set: { "snapshot.pricing": null }, $unset: { "snapshot.lines.$[].unitGross": 1, "snapshot.lines.$[].unitNet": 1 } }).exec();
+    await patchRow(submissions, r.doc._id, (d) => ({ snapshot: { ...d.snapshot!, pricing: null, lines: d.snapshot!.lines.map((l) => ({ ...l, unitGross: undefined, unitNet: undefined })) } }));
     mk.mode = "ok";
-    const stale = (await PreorderSubmission.findById(r.doc._id).exec())!;
+    const stale = (await get(submissions, r.doc._id));
     const blocked = await registerSalesOrder(stale._id, { source: "admin", email: "a" }, { port: mk });
     expect(blocked.state).toBe("failed");
     expect(blocked.error).toContain("no pricing snapshot");
@@ -459,7 +457,7 @@ describe("re-pricing a submitted preorder", () => {
     const mk = new MkFake();
     const r = await submit(campaign, mk, { m1: 1 });
     if (!r.ok) throw new Error("submit failed");
-    const rp = await repriceSubmission((await PreorderSubmission.findById(r.doc._id).exec())!, { partner: mk.partnerById });
+    const rp = await repriceSubmission((await get(submissions, r.doc._id)), { partner: mk.partnerById });
     expect(rp.ok === false && rp.error).toBe("has-order");
   });
 });
@@ -496,16 +494,16 @@ describe("unlock / detach / resubmit", () => {
     const r = await submit(campaign, mk, { s1: 1 });
     if (!r.ok) throw new Error("submit failed");
 
-    await PreorderSubmission.updateOne({ _id: r.doc._id }, { $set: { "mkOrder.state": "pending", "mkOrder.lockedAt": new Date() } });
-    const live = (await PreorderSubmission.findById(r.doc._id).exec())!;
+    await patchRow(submissions, r.doc._id, (d) => ({ mkOrder: { ...d.mkOrder!, state: "pending" as const, lockedAt: new Date() } }));
+    const live = (await get(submissions, r.doc._id));
     const refused = await detachSalesOrder(live, { deleteInMk: false, actor: { source: "admin", email: "a" }, port: mk });
     expect(refused.ok).toBe(false);
-    await PreorderSubmission.updateOne({ _id: r.doc._id }, { $set: { "mkOrder.state": "created", "mkOrder.lockedAt": null } });
+    await patchRow(submissions, r.doc._id, (d) => ({ mkOrder: { ...d.mkOrder!, state: "created" as const, lockedAt: null } }));
 
-    const doc = (await PreorderSubmission.findById(r.doc._id).exec())!;
+    const doc = (await get(submissions, r.doc._id));
     const det = await detachSalesOrder(doc, { deleteInMk: false, actor: { source: "admin", email: "a" }, port: mk, reason: "unlock" });
     expect(det.ok).toBe(true);
-    await PreorderSubmission.updateOne({ _id: r.doc._id }, { $set: { status: "draft" } });
+    await patchRow(submissions, r.doc._id, () => ({ status: "draft" as const }));
 
     const r2 = await submit(campaign, mk, { s1: 3 });
     expect(r2.ok).toBe(true);
@@ -524,7 +522,7 @@ describe("unlock / detach / resubmit", () => {
     const mk = new MkFake();
     const r = await submit(campaign, mk, { s1: 1 });
     if (!r.ok) throw new Error("submit failed");
-    const doc = (await PreorderSubmission.findById(r.doc._id).exec())!;
+    const doc = (await get(submissions, r.doc._id));
     const det = await detachSalesOrder(doc, { deleteInMk: true, actor: { source: "admin", email: "a" }, port: mk });
     expect(det.ok && det.deletedInMk).toBe(true);
     expect(mk.orders.size).toBe(0);
@@ -537,7 +535,7 @@ describe("publication", () => {
     const mk = new MkFake();
     const r = await submit(campaign, mk, { s1: 100, m1: 20 });
     if (!r.ok) throw new Error("submit failed");
-    let doc = (await PreorderSubmission.findById(r.doc._id).exec())!;
+    let doc = (await get(submissions, r.doc._id));
     expect(toPortalSubmissionView(doc).published).toBe(false);
 
     // Staff cut the allocation in MK.
@@ -545,7 +543,7 @@ describe("publication", () => {
 
     const pub = await publishResult(doc, true, { source: "admin", email: "a" }, { port: mk });
     expect(pub.ok).toBe(true);
-    doc = (await PreorderSubmission.findById(r.doc._id).exec())!;
+    doc = (await get(submissions, r.doc._id));
     expect(doc.resultPublishedToCustomer).toBe(true);
     expect(toPortalSubmissionView(doc).published).toBe(true);
     expect(toSubmissionView(doc).stage).toBe("published");
@@ -565,7 +563,7 @@ describe("publication", () => {
 
     // Unpublish hides again.
     await publishResult(doc, false, { source: "admin", email: "a" }, { port: mk });
-    doc = (await PreorderSubmission.findById(r.doc._id).exec())!;
+    doc = (await get(submissions, r.doc._id));
     expect(toPortalSubmissionView(doc).published).toBe(false);
   });
 
@@ -575,7 +573,7 @@ describe("publication", () => {
     const r = await submit(campaign, mk, { s1: 1 });
     if (!r.ok) throw new Error("submit failed");
     mk.orders.clear();
-    const doc = (await PreorderSubmission.findById(r.doc._id).exec())!;
+    const doc = (await get(submissions, r.doc._id));
     const pub = await publishResult(doc, true, { source: "admin", email: "a" }, { port: mk });
     expect(pub.ok).toBe(false);
     expect(pub.ok === false && pub.status).toBe(409);

@@ -10,8 +10,8 @@ import "server-only";
 
 import { getMkProductPrices, pickMkListNetPrice, productTaxCode, listSalesPricelists } from "@/lib/metakocka";
 import { referencedPricelists } from "@/lib/preorder-effective";
-import { PreorderCampaign, toCampaignAdminView } from "@/lib/preorder";
-import type { IPreorderCampaign } from "@/models/preorder-campaign";
+import { toCampaignAdminView } from "@/lib/preorder";
+import { savePriceBooks, type IPreorderCampaign } from "@/models/preorder-campaign";
 import type { MkProductPrice } from "@/types/documents";
 
 export type PriceBookRefreshResult = {
@@ -22,7 +22,7 @@ export type PriceBookRefreshResult = {
 }[];
 
 // Refresh the campaign's price books for the given lists (default: every list referenced
-// by its markets / customer rules) and persist them with a targeted $set — the builder
+// by its markets / customer rules) and persist them with a targeted update — the builder
 // autosaves `tabs` from client state concurrently, so rows are never written here.
 export async function refreshPriceBooks(doc: IPreorderCampaign, pricelists?: string[]): Promise<PriceBookRefreshResult> {
   const admin = toCampaignAdminView(doc);
@@ -33,8 +33,7 @@ export async function refreshPriceBooks(doc: IPreorderCampaign, pricelists?: str
   );
   if (codes.length === 0) {
     const empty = wanted.map((p) => ({ pricelist: p, currency: null, fetchedAt: new Date(), entries: [], missing: 0 }));
-    await PreorderCampaign.updateOne({ _id: doc._id }, { $set: { priceBooks: empty } }).exec();
-    doc.priceBooks = empty;
+    await savePriceBooks(doc, empty);
     return empty.map((b) => ({ pricelist: b.pricelist, entries: 0, missing: 0, currency: null }));
   }
 
@@ -54,8 +53,7 @@ export async function refreshPriceBooks(doc: IPreorderCampaign, pricelists?: str
   });
 
   // Books for lists no longer referenced are dropped — they would go stale silently.
-  await PreorderCampaign.updateOne({ _id: doc._id }, { $set: { priceBooks: books } }).exec();
-  doc.priceBooks = books;
+  await savePriceBooks(doc, books);
   return books.map((b) => ({ pricelist: b.pricelist, entries: b.entries.length, missing: b.missing, currency: b.currency }));
 }
 

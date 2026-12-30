@@ -1,11 +1,8 @@
 import { NextResponse } from "next/server";
 import { resolvePortalAccount } from "@/lib/portal";
-import {
-  connectDB,
-  PreorderSubmission,
-  toPortalSubmissionView,
-  toObjectId,
-} from "@/lib/preorder";
+import { getSql } from "@/lib/db";
+import { toId, toPortalSubmissionView } from "@/lib/preorder";
+import { submissions } from "@/models/preorder-submission";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -18,26 +15,27 @@ export async function POST(request: Request) {
   const resolved = await resolvePortalAccount(body.account);
   if (!resolved) return NextResponse.json({ error: "no-account" }, { status: 404 });
   const { partner } = resolved;
-  const campaignId = (body.campaignId || "").trim();
-  if (!toObjectId(campaignId)) return NextResponse.json({ error: "invalid campaign" }, { status: 400 });
+  const campaignId = toId((body.campaignId || "").trim());
+  if (!campaignId) return NextResponse.json({ error: "invalid campaign" }, { status: 400 });
 
-  await connectDB();
-  const subId = body.submissionId && toObjectId(body.submissionId) ? body.submissionId : null;
-  const doc = await PreorderSubmission.findOne(
-    subId ? { _id: subId, campaignId, partnerMkId: partner.mkId } : { campaignId, partnerMkId: partner.mkId },
-  )
-    .sort({ seq: -1 })
-    .exec();
+  const subId = toId(body.submissionId);
+  const sql = getSql();
+  const [row] = await sql`
+    SELECT * FROM preorder_submissions
+    WHERE campaign_id = ${campaignId} AND partner_mk_id = ${partner.mkId} AND ${subId ? sql`id = ${subId}` : sql`true`}
+    ORDER BY seq DESC LIMIT 1`;
+  const doc = row ? submissions.fromRow(row) : null;
   if (!doc) return NextResponse.json({ error: "not found" }, { status: 404 });
 
-  // Only a locked (submitted/confirmed) preorder can be requested to unlock.
-  if (doc.status !== "submitted" && doc.status !== "confirmed") {
-    return NextResponse.json({ error: "not locked" }, { status: 400 });
-  }
-
-  doc.unlockRequestNote = (body.note || "").trim().slice(0, 2000) || null;
-  doc.unlockRequestedAt = new Date();
-  await doc.save();
+  // Only a locked (submitted/confirmed) preorder can be requested to unlock. Checked on
+  // the current record: an admin may be unlocking it at this moment.
+  const requested = await submissions.edit(doc, (d) => {
+    if (d.status !== "submitted" && d.status !== "confirmed") return false;
+    d.unlockRequestNote = (body.note || "").trim().slice(0, 2000) || null;
+    d.unlockRequestedAt = new Date();
+    return true;
+  });
+  if (!requested) return NextResponse.json({ error: "not locked" }, { status: 400 });
 
   return NextResponse.json({ submission: toPortalSubmissionView(doc) });
 }

@@ -3,7 +3,7 @@
 // Shared shapes for the Preorder module (admin sheet builder + partner fill portal +
 // admin review + markets/customers configuration). These are the WIRE views exchanged
 // between the API routes and the client — ids are strings, dates are ISO strings. The
-// MongoDB documents that back them live in models/preorder-campaign.ts and
+// stored records that back them live in models/preorder-campaign.ts and
 // models/preorder-submission.ts; keep the field names aligned. Framework-agnostic on
 // purpose (imported client & server).
 //

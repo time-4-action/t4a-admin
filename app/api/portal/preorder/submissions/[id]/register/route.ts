@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
-import type { Types } from "mongoose";
 import { resolvePortalAccount } from "@/lib/portal";
-import { connectDB, PreorderSubmission, toObjectId, toPortalSubmissionView } from "@/lib/preorder";
+import { findSubmission, toPortalSubmissionView } from "@/lib/preorder";
 import { registerSalesOrder } from "@/lib/preorder-mk";
 import { repriceSubmission } from "@/lib/preorder-submit";
 
@@ -21,10 +20,8 @@ export async function POST(req: Request, { params }: RouteParams) {
   const resolved = await resolvePortalAccount(new URL(req.url).searchParams.get("account"));
   if (!resolved) return NextResponse.json({ error: "no-account" }, { status: 404 });
   const { partner } = resolved;
-  if (!toObjectId(id)) return NextResponse.json({ error: "not found" }, { status: 404 });
 
-  await connectDB();
-  const doc = await PreorderSubmission.findById(id).exec();
+  const doc = await findSubmission(id);
   if (!doc || doc.partnerMkId !== partner.mkId) return NextResponse.json({ error: "not found" }, { status: 404 });
   if (doc.status !== "submitted") return NextResponse.json({ error: "not submitted" }, { status: 409 });
   const view = toPortalSubmissionView(doc);
@@ -38,7 +35,7 @@ export async function POST(req: Request, { params }: RouteParams) {
     const rp = await repriceSubmission(doc);
     if (!rp.ok) return NextResponse.json({ error: rp.error, message: rp.message, submission: toPortalSubmissionView(doc) }, { status: rp.status });
   }
-  await registerSalesOrder(doc._id as Types.ObjectId, { source: "customer" }, { partner });
-  const fresh = await PreorderSubmission.findById(id).exec();
+  await registerSalesOrder(doc._id, { source: "customer" }, { partner });
+  const fresh = await findSubmission(id);
   return NextResponse.json({ submission: toPortalSubmissionView(fresh ?? doc) });
 }

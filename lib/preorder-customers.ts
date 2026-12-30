@@ -4,17 +4,16 @@ import "server-only";
 //
 // The Markets & Customers read models for ONE campaign: the customers table (directory
 // rows joined with campaign access / submission / rule state and the resolved
-// provenance) and the map's per-country aggregates. Mongo only — no Metakocka.
+// provenance) and the map's per-country aggregates. Database only — no Metakocka.
 
-import { Types } from "mongoose";
-import { PreorderAccess } from "@/models/preorder-access";
-import { PreorderSubmission } from "@/models/preorder-submission";
-import type { IPreorderCampaign } from "@/models/preorder-campaign";
-import { MkCustomer, type IMkCustomer } from "@/models/mk-customer";
-import { PreorderCampaign } from "@/models/preorder-campaign";
-import { connectDB, toCampaignAdminView, partnerContextFor, totalsView } from "@/lib/preorder";
+import { getSql } from "@/lib/db";
+import { accessGrants } from "@/models/preorder-access";
+import { submissions } from "@/models/preorder-submission";
+import { campaigns as campaignTable, type IPreorderCampaign } from "@/models/preorder-campaign";
+import type { IMkCustomer } from "@/models/mk-customer";
+import { toCampaignAdminView, partnerContextFor, totalsView } from "@/lib/preorder";
 import { resolveProvenanceOnly } from "@/lib/preorder-effective";
-import { countMkCustomersByCountry, effectiveCountryIso, listMkCustomers, toMkCustomerView, type CustomerKind, type MkCustomerView } from "@/lib/mk-customers";
+import { countMkCustomersByCountry, effectiveCountryIso, getMkCustomersByIds, listMkCustomers, toMkCustomerView, type CustomerKind, type MkCustomerView } from "@/lib/mk-customers";
 import { allCountryNames, countryName } from "@/lib/countries";
 import { submissionStage, type MarketColor, type SubmissionStage, type SubmissionStatus } from "@/types/preorder";
 
@@ -49,23 +48,21 @@ export type CustomerActivity = {
 };
 
 // Which campaigns each customer unlocked / started / submitted, across EVERY
-// campaign (Preorder → Customers and the agent API). Mongo only.
+// campaign (Preorder → Customers and the agent API). Database only.
 export async function customerPreorderActivity(ids: string[]): Promise<Record<string, CustomerActivity>> {
   const activity: Record<string, CustomerActivity> = {};
   if (ids.length === 0) return activity;
-  await connectDB();
+  const sql = getSql();
   const [access, subs] = await Promise.all([
-    PreorderAccess.find({ partnerMkId: { $in: ids } }).select("campaignId partnerMkId").lean().exec(),
-    PreorderSubmission.find({ partnerMkId: { $in: ids } })
-      .select("campaignId partnerMkId status mkOrder mkSalesOrder resultPublishedToCustomer totals")
-      .lean()
-      .exec(),
+    sql`SELECT id, campaign_id, partner_mk_id FROM preorder_access WHERE partner_mk_id = ANY(${ids}) ORDER BY created_at, id`.then((r) => r.map(accessGrants.fromRow)),
+    sql`SELECT id, campaign_id, partner_mk_id, status, mk_order, mk_sales_order, result_published_to_customer, totals
+        FROM preorder_submissions WHERE partner_mk_id = ANY(${ids}) ORDER BY created_at, id`.then((r) => r.map(submissions.fromRow)),
   ]);
-  const campaignIds = Array.from(new Set([...access, ...subs].map((x) => String(x.campaignId))));
+  const campaignIds = Array.from(new Set([...access, ...subs].map((x) => x.campaignId)));
   const campaigns = campaignIds.length
-    ? await PreorderCampaign.find({ _id: { $in: campaignIds.map((id) => new Types.ObjectId(id)) } }).select("title season status currency").lean().exec()
+    ? (await sql`SELECT id, title, season, status, currency FROM preorder_campaigns WHERE id = ANY(${campaignIds})`).map(campaignTable.fromRow)
     : [];
-  const campaignById = new Map(campaigns.map((c) => [String(c._id), c]));
+  const campaignById = new Map(campaigns.map((c) => [c._id, c]));
 
   const entry = (pid: string, cid: string) => {
     const a = (activity[pid] ??= { campaigns: [], unlocked: 0, submitted: 0 });
@@ -88,14 +85,14 @@ export async function customerPreorderActivity(ids: string[]): Promise<Record<st
     return { a, row };
   };
   for (const g of access) {
-    const { a, row } = entry(g.partnerMkId, String(g.campaignId));
+    const { a, row } = entry(g.partnerMkId, g.campaignId);
     if (!row.unlocked) {
       row.unlocked = true;
       a.unlocked += 1;
     }
   }
   for (const s of subs) {
-    const { a, row } = entry(s.partnerMkId, String(s.campaignId));
+    const { a, row } = entry(s.partnerMkId, s.campaignId);
     row.stage = submissionStage({
       status: s.status,
       mkOrder: s.mkOrder?.state ? { state: s.mkOrder.state, buyerOrder: s.mkOrder.buyerOrder ?? "", attempts: s.mkOrder.attempts ?? 0 } : null,
@@ -126,15 +123,13 @@ type CampaignFacts = {
   subs: Map<string, { id: string; stage: SubmissionStage; published: boolean }>;
 };
 
-async function campaignFacts(campaignId: Types.ObjectId): Promise<CampaignFacts> {
+async function campaignFacts(campaignId: string): Promise<CampaignFacts> {
+  const sql = getSql();
   const [grants, subs] = await Promise.all([
-    PreorderAccess.find({ campaignId }, { partnerMkId: 1, grantedAt: 1 }).lean().exec(),
-    PreorderSubmission.find(
-      { campaignId },
-      { partnerMkId: 1, status: 1, "mkOrder.state": 1, "mkSalesOrder.mkId": 1, "mkSalesOrder.countCode": 1, resultPublishedToCustomer: 1 },
-    )
-      .lean()
-      .exec(),
+    sql`SELECT id, partner_mk_id, granted_at FROM preorder_access WHERE campaign_id = ${campaignId}`.then((r) => r.map(accessGrants.fromRow)),
+    // Oldest first: with several preorders the latest one is the partner's state.
+    sql`SELECT id, partner_mk_id, status, mk_order, mk_sales_order, result_published_to_customer
+        FROM preorder_submissions WHERE campaign_id = ${campaignId} ORDER BY created_at, id`.then((r) => r.map(submissions.fromRow)),
   ]);
   return {
     access: new Map(grants.map((g) => [g.partnerMkId, g.grantedAt])),
@@ -146,7 +141,7 @@ async function campaignFacts(campaignId: Types.ObjectId): Promise<CampaignFacts>
           mkSalesOrder: s.mkSalesOrder?.mkId ? { mkId: s.mkSalesOrder.mkId, countCode: s.mkSalesOrder.countCode } : null,
           resultPublishedToCustomer: s.resultPublishedToCustomer,
         });
-        return [s.partnerMkId, { id: String(s._id), stage, published: stage === "published" }];
+        return [s.partnerMkId, { id: s._id, stage, published: stage === "published" }];
       }),
     ),
   };
@@ -187,8 +182,7 @@ export async function listCampaignCustomers(
   campaignDoc: IPreorderCampaign,
   query: CustomersQuery,
 ): Promise<{ items: CustomerRow[]; total: number; page: number; pageSize: number }> {
-  await connectDB();
-  const facts = await campaignFacts(campaignDoc._id as Types.ObjectId);
+  const facts = await campaignFacts(campaignDoc._id);
   const admin = toCampaignAdminView(campaignDoc);
   const ruleIds = new Set(admin.customerRules.map((r) => r.partnerMkId));
 
@@ -240,10 +234,9 @@ export async function listCampaignCustomers(
 }
 
 export async function getCampaignCustomer(campaignDoc: IPreorderCampaign, partnerMkId: string): Promise<CustomerRow | null> {
-  await connectDB();
-  const c = await MkCustomer.findOne({ partnerMkId }).exec();
+  const c = (await getMkCustomersByIds([partnerMkId])).get(partnerMkId);
   if (!c) return null;
-  const facts = await campaignFacts(campaignDoc._id as Types.ObjectId);
+  const facts = await campaignFacts(campaignDoc._id);
   return rowFor(campaignDoc, c, facts);
 }
 
@@ -267,9 +260,8 @@ export async function campaignGeo(campaignDoc: IPreorderCampaign): Promise<{
   kinds: { business: number; person: number };
   countries: Record<string, string>;
 }> {
-  await connectDB();
   const admin = toCampaignAdminView(campaignDoc);
-  const [byIso, facts] = await Promise.all([countMkCustomersByCountry(), campaignFacts(campaignDoc._id as Types.ObjectId)]);
+  const [byIso, facts] = await Promise.all([countMkCustomersByCountry(), campaignFacts(campaignDoc._id)]);
   const out: Record<string, CountryGeo> = {};
   const marketOf = (iso: string) => admin.markets.find((m) => m.countries.includes(iso))?.id ?? null;
   const ensure = (iso: string) => (out[iso] ??= { customers: 0, business: 0, person: 0, unlocked: 0, submitted: 0, published: 0, overrides: 0, marketId: marketOf(iso) });
@@ -284,8 +276,8 @@ export async function campaignGeo(campaignDoc: IPreorderCampaign): Promise<{
   // Campaign-scoped counters need each participant's country (small sets).
   const ids = new Set([...facts.access.keys(), ...facts.subs.keys(), ...admin.customerRules.map((r) => r.partnerMkId)]);
   if (ids.size) {
-    const docs = await MkCustomer.find({ partnerMkId: { $in: Array.from(ids) } }, { partnerMkId: 1, countryIso: 1, countryIsoManual: 1 }).lean().exec();
-    const isoOf = new Map(docs.map((d) => [d.partnerMkId, effectiveCountryIso(d)]));
+    const docs = await getMkCustomersByIds(Array.from(ids));
+    const isoOf = new Map(Array.from(docs, ([id, d]) => [id, effectiveCountryIso(d)]));
     for (const r of admin.customerRules) if (r.countryIso) isoOf.set(r.partnerMkId, r.countryIso.toUpperCase());
     for (const id of ids) {
       const iso = isoOf.get(id);

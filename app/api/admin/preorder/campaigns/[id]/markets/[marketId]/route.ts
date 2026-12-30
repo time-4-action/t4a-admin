@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { ensurePriceBooks } from "@/lib/preorder-pricebooks";
-import { connectDB, PreorderCampaign, toCampaignAdminView, toObjectId } from "@/lib/preorder";
+import { findCampaign, toCampaignAdminView } from "@/lib/preorder";
 import { deleteMarket, upsertMarket } from "@/lib/preorder-markets";
 
 export const runtime = "nodejs";
@@ -12,9 +12,7 @@ type RouteParams = { params: Promise<{ id: string; marketId: string }> };
 // (name / color / countries / config; `config` replaces the whole layer).
 export async function PATCH(request: Request, { params }: RouteParams) {
   const { id, marketId } = await params;
-  if (!toObjectId(id)) return NextResponse.json({ error: "not found" }, { status: 404 });
-  await connectDB();
-  const doc = await PreorderCampaign.findById(id).exec();
+  const doc = await findCampaign(id);
   if (!doc) return NextResponse.json({ error: "not found" }, { status: 404 });
   const body = await request.json().catch(() => ({}));
   const res = await upsertMarket(doc, body, marketId);
@@ -26,9 +24,7 @@ export async function PATCH(request: Request, { params }: RouteParams) {
 // DELETE — removes the market; customer rules pointing at it fall back to their country.
 export async function DELETE(_req: Request, { params }: RouteParams) {
   const { id, marketId } = await params;
-  if (!toObjectId(id)) return NextResponse.json({ error: "not found" }, { status: 404 });
-  await connectDB();
-  const doc = await PreorderCampaign.findById(id).exec();
+  const doc = await findCampaign(id);
   if (!doc) return NextResponse.json({ error: "not found" }, { status: 404 });
   const res = await deleteMarket(doc, marketId);
   if ("error" in res) return NextResponse.json(res, { status: res.status });

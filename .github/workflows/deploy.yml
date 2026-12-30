@@ -32,6 +32,23 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # The integration tests run on a real Postgres. MongoDB is only for the test of the
+    # one-time copy (scripts/copy-from-mongo).
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s
+          --health-timeout 5s --health-retries 30
+      mongo:
+        image: mongo:4.4
+        ports: ["27017:27017"]
+    env:
+      TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+      MONGO_TEST_URI: mongodb://127.0.0.1:27017
     steps:
       - uses: actions/checkout@v7
 
@@ -42,7 +59,6 @@ jobs:
 
       - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
-      # Integration tests start their own MongoDB via mongodb-memory-server.
       - run: npm test
       # The same build the Dockerfile runs, so a broken build fails the pull
       # request rather than the deploy.
@@ -112,12 +128,12 @@ jobs:
             NEW=${{ env.IMAGE }}:$SHA
             SVC=t4a-admin
 
-            # The image the service runs now is what a failed deploy goes back to.
-            PREV=""
-            CID=$(docker compose ps -q $SVC 2>/dev/null || true)
-            if [ -n "$CID" ]; then
-              PREV=$(docker inspect --format '{{.Config.Image}}' "$CID")
-            fi
+            # The image the service runs now, or ran when it was stopped, is what
+            # a failed deploy goes back to. `-a` also lists `docker compose run`
+            # containers; those don't count.
+            PREV=$(docker compose ps -aq $SVC 2>/dev/null | xargs -r docker inspect \
+              --format '{{index .Config.Labels "com.docker.compose.oneoff"}} {{.Config.Image}}' |
+              sed -n 's/^False //p' | head -n 1)
             echo "running: ${PREV:-nothing}  deploying: $NEW"
 
             healthy() {
@@ -150,6 +166,18 @@ jobs:
               [ "$i" = 3 ] && exit 1
               echo "pull failed, retrying"; sleep 10
             done
+
+            # For a release that needs work on the server first (docs/deployment.md):
+            # while the file hold-deploy exists, the new image waits here.
+            for i in $(seq 1 120); do
+              [ -e hold-deploy ] || break
+              echo "on hold: $PWD/hold-deploy exists"
+              sleep 5
+            done
+            if [ -e hold-deploy ]; then
+              echo "still on hold after 10 minutes, nothing was changed"
+              exit 1
+            fi
 
             if docker compose up -d --remove-orphans $SVC && healthy && on_commit; then
               echo "healthy on $NEW"

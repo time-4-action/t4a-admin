@@ -1,16 +1,16 @@
 // The agent bridge (GET/POST /api/agent/admin, lib/agent-bridge.ts): the agent runs the
 // admin pages' own API handlers as the staff member who asked, with that person's
-// Auth0 roles (faked here), against seeded Mongo.
+// Auth0 roles (faked here), against seeded data in Postgres.
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 
-import { startMongo, stopMongo, clearMongo } from "./helpers/mongo";
+import { startDb, stopDb, clearDb, create, get } from "./helpers/db";
 import { baseCampaign } from "./helpers/fixtures";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
 import { setAgentIdentityLookupForTests } from "@/lib/agent-identity";
 import { auth0 } from "@/lib/auth";
-import { PreorderCampaign } from "@/models/preorder-campaign";
+import { campaigns } from "@/models/preorder-campaign";
 import { getVatSettings } from "@/lib/vat-settings";
 import * as bridge from "@/app/api/agent/admin/route";
 
@@ -37,7 +37,7 @@ async function call(body: unknown, token = WRITE) {
 
 async function makeCampaign() {
   const c = baseCampaign();
-  return PreorderCampaign.create({
+  return create(campaigns, {
     title: c.title, season: c.season, currency: c.currency, status: "open", partnerPricelist: c.partnerPricelist, rrpPricelist: c.rrpPricelist,
     tabs: c.tabs, markets: [], customerRules: [], priceBooks: [], vatOverrides: [], shareToken: "SECRET-share",
   });
@@ -49,15 +49,15 @@ beforeAll(async () => {
   process.env.AGENT_WRITE_TOKEN = WRITE;
   process.env.AGENT_READ_TOKEN = READ;
   setAgentIdentityLookupForTests(async (sub) => people[sub] ?? null);
-  await startMongo();
+  await startDb();
 });
 afterAll(async () => {
   delete process.env.AGENT_WRITE_TOKEN;
   delete process.env.AGENT_READ_TOKEN;
-  await stopMongo();
+  await stopDb();
 });
 beforeEach(async () => {
-  await clearMongo();
+  await clearDb();
   invalidateAuth0Cache();
 });
 
@@ -85,9 +85,9 @@ describe("route list", () => {
 describe("guards", () => {
   it("changes need the write token; reads take the read token", async () => {
     const c = await makeCampaign();
-    expect((await call({ actor: ACTOR, method: "PATCH", path: `/api/admin/preorder/campaigns/${c.id}`, body: { title: "x" } }, READ)).status).toBe(401);
-    expect((await call({ actor: ACTOR, method: "GET", path: `/api/admin/preorder/campaigns/${c.id}` }, READ)).status).toBe(200);
-    expect((await call({ actor: ACTOR, method: "GET", path: `/api/admin/preorder/campaigns/${c.id}` }, "nope")).status).toBe(401);
+    expect((await call({ actor: ACTOR, method: "PATCH", path: `/api/admin/preorder/campaigns/${c._id}`, body: { title: "x" } }, READ)).status).toBe(401);
+    expect((await call({ actor: ACTOR, method: "GET", path: `/api/admin/preorder/campaigns/${c._id}` }, READ)).status).toBe(200);
+    expect((await call({ actor: ACTOR, method: "GET", path: `/api/admin/preorder/campaigns/${c._id}` }, "nope")).status).toBe(401);
   });
 
   it("unknown routes, excluded routes, wrong methods and odd paths are refused", async () => {
@@ -111,14 +111,14 @@ describe("guards", () => {
 describe("runs the page's own handler as the person", () => {
   it("PATCH a campaign's volume discount tiers, like the builder's save", async () => {
     const c = await makeCampaign();
-    const got = await call({ actor: ACTOR, method: "GET", path: `/api/admin/preorder/campaigns/${c.id}` });
+    const got = await call({ actor: ACTOR, method: "GET", path: `/api/admin/preorder/campaigns/${c._id}` });
     expect(got.status).toBe(200);
     expect(JSON.stringify(got.body)).not.toContain("SECRET-share");
     const tabs = got.body.campaign.tabs;
     tabs[0].tiers = [{ id: "t2", name: "Gold", minAmount: 5000, discountPct: 12 }, { id: "t1", name: "Silver", minAmount: 1000, discountPct: 5 }];
-    const saved = await call({ actor: ACTOR, method: "PATCH", path: `/api/admin/preorder/campaigns/${c.id}`, body: { tabs } });
+    const saved = await call({ actor: ACTOR, method: "PATCH", path: `/api/admin/preorder/campaigns/${c._id}`, body: { tabs } });
     expect(saved.status).toBe(200);
-    const doc = await PreorderCampaign.findById(c.id).lean();
+    const doc = await get(campaigns, c._id);
     expect(JSON.parse(JSON.stringify(doc!.tabs[0]))).toMatchObject({ tiers: [{ name: "Silver", minAmount: 1000, discountPct: 5 }, { name: "Gold", minAmount: 5000, discountPct: 12 }] });
   });
 

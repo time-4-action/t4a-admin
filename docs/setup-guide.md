@@ -8,7 +8,7 @@ Complete guide for setting up the admin dashboard from scratch.
 - **npm** 10+
 - **Docker** (for production deployment)
 - An **Auth0** tenant with Management API access
-- A **MongoDB** instance (shared with the main chat application)
+- A **Postgres 18** database (the README has a one-line local container)
 
 ## 1. Install Dependencies
 
@@ -59,7 +59,7 @@ exports.onExecutePostLogin = async (event, api) => {
 
 ## 3. Environment Variables
 
-Create `.env.local` in the project root:
+Create `.env.local` in the project root (`cp .env.example .env.local`):
 
 ```env
 # Auth0 - Web Application
@@ -74,8 +74,10 @@ AUTH0_MGMT_CLIENT_ID=<admin-web-mgmt client_id>
 AUTH0_MGMT_CLIENT_SECRET=<admin-web-mgmt client_secret>
 AUTH0_DB_CONNECTION=Username-Password-Authentication
 
-# MongoDB (same instance as the chat app)
-MONGODB_URI=mongodb+srv://...
+# Postgres: this app's own database (its tables are created at start)
+DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres
+# The chat app's database: AI usage, conversations, spending limits (optional)
+CHAT_DATABASE_URL=
 
 # Read-only token for the T4A agent (t4a-agent) calling /api/agent/*.
 # Generate with: openssl rand -hex 32  (unset = the agent API answers 503)

@@ -1,10 +1,10 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { startMongo, stopMongo, clearMongo } from "./helpers/mongo";
+import { startDb, stopDb, clearDb } from "./helpers/db";
 import { getVatSettings, saveVatSettings } from "@/lib/vat-settings";
 
-beforeAll(startMongo);
-afterAll(stopMongo);
-beforeEach(clearMongo);
+beforeAll(startDb);
+afterAll(stopDb);
+beforeEach(clearDb);
 
 describe("global VAT settings", () => {
   it("reads as empty (nothing configured) until saved", async () => {

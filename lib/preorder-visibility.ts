@@ -14,7 +14,8 @@ import "server-only";
 //      of a submission. Covers orphans (submission deleted) and lost links.
 // Legacy hand-pushed orders (no `mkOrder`) never match ⇒ unchanged behaviour.
 
-import { connectDB, PreorderSubmission } from "@/lib/preorder";
+import { getSql } from "@/lib/db";
+import { submissions } from "@/models/preorder-submission";
 import type { DocDetail, DocSummary, MkPartner } from "@/types/documents";
 import { PREORDER_MARKER } from "@/types/preorder";
 
@@ -25,13 +26,10 @@ export type PreorderVisibility = {
 };
 
 export async function preorderVisibility(partnerMkId: string): Promise<PreorderVisibility> {
-  await connectDB();
-  const subs = await PreorderSubmission.find(
-    { partnerMkId, $or: [{ "mkOrder.state": "created" }, { "mkSalesOrderHistory.0": { $exists: true } }] },
-    { "mkSalesOrder.mkId": 1, "mkOrder.state": 1, mkSalesOrderHistory: 1, resultPublishedToCustomer: 1 },
-  )
-    .lean()
-    .exec();
+  const rows = await getSql()`
+    SELECT id, mk_sales_order, mk_order, mk_sales_order_history, result_published_to_customer FROM preorder_submissions
+    WHERE partner_mk_id = ${partnerMkId} AND (mk_order->>'state' = 'created' OR mk_sales_order_history <> '[]')`;
+  const subs = rows.map(submissions.fromRow);
 
   const visible = new Set<string>();
   const hidden = new Set<string>();
@@ -76,16 +74,15 @@ export type PreorderOrderAnnotation = { submissionId: string; campaignId: string
 export async function annotatePreorderOrders(items: DocSummary[]): Promise<Record<string, PreorderOrderAnnotation>> {
   const ids = items.filter((d) => d.kind === "order").map((d) => d.mkId);
   if (ids.length === 0) return {};
-  await connectDB();
-  const subs = await PreorderSubmission.find(
-    { $or: [{ "mkSalesOrder.mkId": { $in: ids } }, { "mkSalesOrderHistory.mkId": { $in: ids } }] },
-    { campaignId: 1, "mkSalesOrder.mkId": 1, "mkOrder.state": 1, mkSalesOrderHistory: 1, resultPublishedToCustomer: 1 },
-  )
-    .lean()
-    .exec();
+  const rows = await getSql()`
+    SELECT id, campaign_id, mk_sales_order, mk_order, mk_sales_order_history, result_published_to_customer FROM preorder_submissions
+    WHERE mk_sales_order->>'mkId' = ANY(${ids})
+       OR EXISTS (SELECT 1 FROM jsonb_array_elements(mk_sales_order_history) h WHERE h->>'mkId' = ANY(${ids}))
+    ORDER BY created_at, id`;
+  const subs = rows.map(submissions.fromRow);
   const out: Record<string, PreorderOrderAnnotation> = {};
   for (const s of subs) {
-    const base = { submissionId: String(s._id), campaignId: String(s.campaignId) };
+    const base = { submissionId: s._id, campaignId: s.campaignId };
     if (s.mkSalesOrder?.mkId) {
       const legacy = !s.mkOrder?.state;
       out[s.mkSalesOrder.mkId] = { ...base, published: legacy || (s.mkOrder?.state === "created" && !!s.resultPublishedToCustomer), detached: false };

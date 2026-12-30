@@ -17,11 +17,11 @@ import "server-only";
 // Metakocka order picks them up through the `create-mk-order` action with `reprice`.
 
 import type { IPreorderCampaign } from "@/models/preorder-campaign";
-import { customerRuleView, marketView, sanitizeTiers } from "@/lib/preorder";
+import { editCampaign, sanitizeTiers } from "@/lib/preorder";
 import { deleteCustomerRule, upsertCustomerRule, upsertMarket } from "@/lib/preorder-markets";
 import { refreshPriceBooks } from "@/lib/preorder-pricebooks";
 import { getMkCustomer } from "@/lib/mk-customers";
-import type { CommercialConfig } from "@/types/preorder";
+import type { CommercialConfig, CustomerRule, PreorderMarket } from "@/types/preorder";
 
 export const TERM_FIELDS = ["partnerPricelist", "currency", "deadline", "minOrderAmount", "note"] as const;
 type TermField = (typeof TERM_FIELDS)[number];
@@ -129,41 +129,44 @@ export async function applyTerms(doc: IPreorderCampaign, input: TermsInput, acto
   if (unknownTabs.length) return { ok: false, status: 400, error: "unknown tab", details: unknownTabs.map((id) => `no tab ${id} on this campaign`) };
 
   if (input.layer === "campaign") {
-    for (const e of input.tiers ?? []) {
-      const tab = doc.tabs.find((t) => t.id === e.tabId)!;
-      tab.tiers = sanitizeTiers(e.tiers ?? []) as typeof tab.tiers;
-    }
-    doc.markModified("tabs");
-    await doc.save();
+    await editCampaign(doc, (d) => {
+      for (const e of input.tiers ?? []) {
+        const tab = d.tabs.find((t) => t.id === e.tabId);
+        if (tab) tab.tiers = sanitizeTiers(e.tiers ?? []);
+      }
+    });
     return { ok: true, pricelistRefreshed: null };
   }
 
   let pricelist: string | null = null;
   if (input.layer === "market") {
-    const existing = doc.markets.find((m) => m.id === input.marketId);
-    if (!existing) return { ok: false, status: 404, error: "market not found" };
-    const config = nextConfig(marketView(existing).config, input);
-    pricelist = config.partnerPricelist ?? null;
-    const res = await upsertMarket(doc, { config }, input.marketId);
+    if (!doc.markets.some((m) => m.id === input.marketId)) return { ok: false, status: 404, error: "market not found" };
+    const res = await upsertMarket(doc, (prev: PreorderMarket) => ({ config: nextConfig(prev.config, input) }), input.marketId);
     if ("error" in res) return { ok: false, status: res.status, error: res.error };
+    pricelist = res.config.partnerPricelist ?? null;
   } else {
     const pid = input.partnerMkId!;
     if (input.removeRule) {
       const removed = await deleteCustomerRule(doc, pid);
       return removed ? { ok: true, pricelistRefreshed: null } : { ok: false, status: 404, error: "this customer has no rule on the campaign" };
     }
-    const existing = doc.customerRules.find((r) => r.partnerMkId === pid);
-    const prev = existing ? customerRuleView(existing) : null;
-    if (!prev && !(await getMkCustomer(pid))) return { ok: false, status: 404, error: "customer not found in the directory" };
-    const config = nextConfig(prev?.config ?? {}, input);
-    pricelist = config.partnerPricelist ?? null;
+    const hasRule = doc.customerRules.some((r) => r.partnerMkId === pid);
+    const customer = await getMkCustomer(pid);
+    if (!hasRule && !customer) return { ok: false, status: 404, error: "customer not found in the directory" };
     const res = await upsertCustomerRule(
       doc,
       pid,
-      { partnerName: prev?.partnerName || (await getMkCustomer(pid))?.name || "", marketId: prev?.marketId ?? null, countryIso: prev?.countryIso ?? null, note: prev?.note ?? null, config },
+      (prev: CustomerRule | null) => ({
+        partnerName: prev?.partnerName || customer?.name || "",
+        marketId: prev?.marketId ?? null,
+        countryIso: prev?.countryIso ?? null,
+        note: prev?.note ?? null,
+        config: nextConfig(prev?.config ?? {}, input),
+      }),
       actorLabel,
     );
     if ("error" in res) return { ok: false, status: res.status, error: res.error };
+    pricelist = res.config.partnerPricelist ?? null;
   }
 
   // A price list the campaign has no price book for yet would leave the layer without

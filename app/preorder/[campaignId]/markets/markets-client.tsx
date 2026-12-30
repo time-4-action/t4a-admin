@@ -8,7 +8,7 @@
 // access / preorder / override state) and **Markets** (the markets panel next to a
 // Countries table where countries are assigned to markets, singly or in bulk). A
 // contextual right drawer edits a market, a customer or a country. Everything is
-// Mongo-backed; Metakocka is only hit by the explicit sync.
+// Read from our database; Metakocka is only hit by the explicit sync.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";

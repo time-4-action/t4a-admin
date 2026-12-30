@@ -17,7 +17,7 @@ production bucket, or send real customer emails.
 1. **A separate dev server** runs a dev copy of every app.
 2. **Every app gets a `dev` branch.** Merging into `dev` deploys to the dev
    server; merging `dev` → `main` deploys to production (as today).
-3. **Dev apps only talk to dev things**: dev Auth0 tenant, dev MongoDB,
+3. **Dev apps only talk to dev things**: dev Auth0 tenant, dev Postgres,
    `devmainsi.metakocka.si`, the other apps' dev copies.
 4. **A safety lock in every app** refuses production addresses unless the app
    knows it is the live server.
@@ -39,7 +39,7 @@ feature/fix branch
 |---|---|---|
 | Server | `t4a-t2` | Separate dev VM |
 | Auth0 | Production tenant | Dev tenant (`t4a-infra`: `npm run auth0:sync:prod-to-dev`) |
-| MongoDB | Production database | Dev database (`t4a-infra`: `npm run mongo:sync:prod-to-dev`) |
+| Postgres | Production databases | Dev databases |
 | Metakocka | `main.metakocka.si` | `devmainsi.metakocka.si` (own company ids + secret keys) |
 | S3 | Production bucket | Dev bucket, or empty (uploads disabled) |
 | Email (SMTP) | Real sending | Test mailbox / catcher, or empty — never real customers |
@@ -56,7 +56,7 @@ Dev domains follow production: `dev-<name>.time-4-action.com`
   set it everywhere.)
 - Each app has a list of production hosts (`main.metakocka.si`,
   `api.time-4-action.com`, `mkauto.time-4-action.com`, the production Auth0
-  tenant, the production MongoDB host, …).
+  tenant, the production Postgres host, …).
 - Without `APP_ENV=production`:
   - **at startup** the app refuses to start if any setting points at a
     production host, and prints which settings;
@@ -76,7 +76,7 @@ lock) is learned on the simplest one, then copy it.
 | 1 | **t4a-mk-automation** | Metakocka (T4A + CREAGLOBE), own SQLite file, Better Stack heartbeat | Almost only Metakocka. No database to copy. Riskiest to test against production ("Run now" really syncs into CREAGLOBE). |
 | 2 | **t4a-partner-portal** (API) | Shopify, Auth0, MongoDB, product catalogue, … | The admin's preorders need its product catalogue. Most connected — check its full `.env` first. |
 | 3 | **patrik-warranty-form** | MongoDB, S3, Google Sheets, SMTP, Sentry, Mapbox, GA | Sends real emails — SMTP must point at a test mailbox in dev. Google Sheet needs a dev copy or must be off. |
-| 4 | **t4a-admin** | Auth0, MongoDB, Metakocka + all three apps above | Depends on everything, so last. Full design below. |
+| 4 | **t4a-admin** | Auth0, Postgres, Metakocka + all three apps above | Depends on everything, so last. Full design below. |
 
 Until an app has its dev copy, leave its settings **empty** on the dev server —
 only the pages that use it stop working there.
@@ -146,7 +146,7 @@ today; values depend on the branch:
 |---|---|
 | `AUTH0_*` | Dev tenant; add callback `https://dev-admin.time-4-action.com/auth/callback` + logout URL there |
 | `AUTH0_BASE_URL` | `https://dev-admin.time-4-action.com` |
-| `MONGODB_URI` | Dev database |
+| `DATABASE_URL`, `CHAT_DATABASE_URL` | Dev databases |
 | `MK_REST_BASE`, `MK_COMPANY_ID`, `MK_SECRET_KEY` | devmainsi |
 | `PARTNER_API_BASE`, `PRODUCT_API_BASE` + tokens | `dev-api…` once it exists, else empty |
 | `WARRANTY_API_BASE` + token | dev warranty once it exists, else empty |
@@ -161,7 +161,7 @@ today; values depend on the branch:
 2. `deploy/docker-compose.dev.yaml` with the dev URL.
 3. Safety lock (`lib/env-guard.ts`, startup check, check in every outbound
    client: `callWarranty`, `callPartnerPortal`, `callMkAutomation`,
-   `callMetakocka`, product API, S3, MongoDB, Auth0 management); remove the
+   `callMetakocka`, product API, S3, Postgres, Auth0 management); remove the
    production defaults of `MK_REST_BASE` and `PRODUCT_API_BASE`.
 4. `APP_ENV=production` in the production `.env.local` — same release.
 5. Docs: `deployment.md`, CLAUDE.md git workflow, `.env.example` for dev.

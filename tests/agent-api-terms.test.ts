@@ -1,6 +1,6 @@
 // POST /api/agent/preorders/campaigns/:id/terms: volume-discount ladders and commercial
-// terms on the campaign / market / customer layer, against seeded Mongo
-// (mongodb-memory-server). Checks the stored layers and what a partner effectively sees.
+// terms on the campaign / market / customer layer, against seeded data
+// in Postgres. Checks the stored layers and what a partner effectively sees.
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({ refresh: vi.fn(async () => ({ ok: true })) }));
@@ -9,11 +9,11 @@ vi.mock("@/lib/preorder-pricebooks", async (importOriginal) => ({
   refreshPriceBooks: h.refresh,
 }));
 
-import { startMongo, stopMongo, clearMongo } from "./helpers/mongo";
+import { startDb, stopDb, clearDb, create, get } from "./helpers/db";
 import { baseCampaign } from "./helpers/fixtures";
 import { loadEffectiveCampaignForPartner } from "@/lib/preorder";
-import { PreorderCampaign, type IPreorderCampaign } from "@/models/preorder-campaign";
-import { MkCustomer } from "@/models/mk-customer";
+import { campaigns, type IPreorderCampaign } from "@/models/preorder-campaign";
+import { mkCustomers } from "@/models/mk-customer";
 import * as termsRoute from "@/app/api/agent/preorders/campaigns/[id]/terms/route";
 
 const WRITE = "w".repeat(64);
@@ -35,14 +35,14 @@ async function post(body: unknown, id: string, token = WRITE) {
 
 async function makeCampaign(): Promise<IPreorderCampaign> {
   const c = baseCampaign();
-  return PreorderCampaign.create({
+  return create(campaigns, {
     title: c.title, season: c.season, currency: c.currency, status: "open", partnerPricelist: c.partnerPricelist, rrpPricelist: c.rrpPricelist,
     tabs: c.tabs, customerRules: [], priceBooks: [], vatOverrides: [],
     markets: [{ id: "m-de", name: "Germany", color: "sky", countries: ["DE"], config: {} }],
   });
 }
 
-const fresh = async (c: IPreorderCampaign) => (await PreorderCampaign.findById(c._id).exec())!;
+const fresh = async (c: IPreorderCampaign) => (await get(campaigns, c._id));
 const ladder = (tiers: { minAmount: number; discountPct: number }[] | undefined) => (tiers ?? []).map((t) => [t.minAmount, t.discountPct]);
 
 vi.spyOn(console, "info").mockImplementation(() => undefined);
@@ -50,15 +50,15 @@ vi.spyOn(console, "info").mockImplementation(() => undefined);
 beforeAll(async () => {
   process.env.AGENT_WRITE_TOKEN = WRITE;
   process.env.AGENT_READ_TOKEN = READ;
-  await startMongo();
+  await startDb();
 });
 afterAll(async () => {
   delete process.env.AGENT_WRITE_TOKEN;
   delete process.env.AGENT_READ_TOKEN;
-  await stopMongo();
+  await stopDb();
 });
 beforeEach(async () => {
-  await clearMongo();
+  await clearDb();
   h.refresh.mockClear();
 });
 
@@ -129,7 +129,7 @@ describe("POST /api/agent/preorders/campaigns/:id/terms", () => {
   });
 
   it("gives one customer their own discount (rule created from the directory), which they then see", async () => {
-    await MkCustomer.create({ partnerMkId: "p9", name: "Surf Shop Nine", lastSeenInMk: new Date(), mkSyncedAt: new Date() });
+    await create(mkCustomers, { partnerMkId: "p9", name: "Surf Shop Nine", lastSeenInMk: new Date(), mkSyncedAt: new Date() });
     const c = await makeCampaign();
     const r = await post({ actor: ACTOR, layer: "customer", partnerMkId: "p9", tiers: [{ tabId: "tab-sails", tiers: [{ minAmount: 0, discountPct: 20 }] }], set: { note: "Loyalty deal" } }, String(c._id));
     expect(r.status).toBe(200);

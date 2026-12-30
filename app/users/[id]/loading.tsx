@@ -9,7 +9,7 @@ import {
 
 // Structural twin of page.tsx — same shell, hero, sections and sidebar, with
 // the user's data swapped for shimmer. Shown while the six server-side
-// Auth0 + Mongo calls resolve.
+// Auth0 + database calls resolve.
 export default function UserDetailLoading() {
   return (
     <SkeletonRegion label="Loading user" className="flex flex-col h-full bg-background">

@@ -302,7 +302,7 @@ export function CopyableCode({ code }: { code: string }) {
 
 type Preset = PresetSummary;
 
-// Saved builds (persisted in MongoDB via /api/builder/presets), SHARED across
+// Saved builds (persisted via /api/builder/presets), SHARED across
 // everyone with builder access: anyone can name the current configuration,
 // come back later, and load or update any saved build. `getConfig` snapshots
 // the builder's state; `applyConfig` restores it. A `?preset=<id>` query param

@@ -1,19 +1,19 @@
 // lib/vat-settings.ts — read / write the global VAT rate table (models/vat-settings.ts).
 import "server-only";
-import { connectDB } from "@/lib/mongodb";
-import { VatSettings } from "@/models/vat-settings";
+import { getSql } from "@/lib/db";
+import { vatSettings } from "@/models/vat-settings";
 import { normalizeTaxCodes, normalizeVatRate, normalizeVatRateMap, type VatConfig } from "@/lib/pricing";
 
 export type VatSettingsView = VatConfig & { updatedAt: string | null; updatedBy: string | null };
 
 const EMPTY: VatSettingsView = { rates: {}, fallbackRate: null, taxCodes: [], updatedAt: null, updatedBy: null };
 
-// The current table. An absent document reads as "nothing configured" — the
+// The current table. An absent row reads as "nothing configured" — the
 // resolver then reports every consumer order as vat-missing rather than guessing.
 export async function getVatSettings(): Promise<VatSettingsView> {
-  await connectDB();
-  const doc = await VatSettings.findOne({ key: "vat" }).lean().exec();
-  if (!doc) return EMPTY;
+  const [row] = await getSql()`SELECT * FROM vat_settings WHERE key = 'vat'`;
+  if (!row) return EMPTY;
+  const doc = vatSettings.fromRow(row);
   return {
     rates: normalizeVatRateMap(doc.rates),
     fallbackRate: normalizeVatRate(doc.fallbackRate),
@@ -31,22 +31,18 @@ export async function saveVatSettings(
   input: { rates: unknown; fallbackRate: unknown; taxCodes?: unknown },
   updatedBy: string | null,
 ): Promise<VatSettingsView> {
-  await connectDB();
   const rates = normalizeVatRateMap(input.rates);
-  const fallbackRate = normalizeVatRate(input.fallbackRate);
-  await VatSettings.findOneAndUpdate(
-    { key: "vat" },
-    {
-      $set: {
-        rates: Object.keys(rates)
-          .sort()
-          .map((iso) => ({ iso, rate: rates[iso] })),
-        fallbackRate,
-        ...(input.taxCodes !== undefined ? { taxCodes: normalizeTaxCodes(input.taxCodes) } : {}),
-        updatedBy,
-      },
-    },
-    { upsert: true, returnDocument: "after" },
-  ).exec();
+  const sql = getSql();
+  const values = {
+    rates: Object.keys(rates)
+      .sort()
+      .map((iso) => ({ iso, rate: rates[iso] })),
+    fallbackRate: normalizeVatRate(input.fallbackRate),
+    ...(input.taxCodes !== undefined ? { taxCodes: normalizeTaxCodes(input.taxCodes) } : {}),
+    updatedBy,
+  };
+  await sql`
+    INSERT INTO vat_settings ${sql(vatSettings.newRow(sql, values))}
+    ON CONFLICT (key) DO UPDATE SET ${sql({ ...vatSettings.columns(sql, vatSettings.cast(values)), updatedAt: new Date() })}`;
   return getVatSettings();
 }

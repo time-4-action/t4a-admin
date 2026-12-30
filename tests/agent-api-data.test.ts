@@ -1,7 +1,7 @@
-// The agent API's read models against seeded Mongo data (mongodb-memory-server)
+// The agent API's read models against seeded data in Postgres
 // and mocked upstreams (Auth0 management, partner portal, mk-automation).
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { Types } from "mongoose";
+import { newId } from "@/lib/db";
 
 const mocks = vi.hoisted(() => ({
   listAllUsers: vi.fn(),
@@ -17,17 +17,15 @@ vi.mock("@/lib/mk-api", () => ({ callMkAutomation: mocks.callMkAutomation }));
 vi.mock("@/lib/partner-api", () => ({ callPartnerPortal: mocks.callPartnerPortal }));
 vi.mock("@/lib/role-users", () => ({ getUsersWithRole: mocks.getUsersWithRole, getRoleUser: mocks.getRoleUser }));
 
-import { startMongo, stopMongo, clearMongo } from "./helpers/mongo";
+import { startDb, stopDb, clearDb, create, get } from "./helpers/db";
 import { baseCampaign } from "./helpers/fixtures";
-import { PreorderCampaign } from "@/models/preorder-campaign";
-import { PreorderSubmission } from "@/models/preorder-submission";
-import { PreorderAccess } from "@/models/preorder-access";
-import { MkCustomer } from "@/models/mk-customer";
-import { PortalAgent } from "@/models/portal-agent";
-import { UserUsage } from "@/models/user-usage";
-import { UserLimit } from "@/models/user-limit";
-import { Conversation } from "@/models/conversation";
-import { BuilderPreset } from "@/models/builder-preset";
+import { campaigns } from "@/models/preorder-campaign";
+import { submissions } from "@/models/preorder-submission";
+import { accessGrants } from "@/models/preorder-access";
+import { mkCustomers } from "@/models/mk-customer";
+import { portalAgents } from "@/models/portal-agent";
+import { seedConversation, seedLimit, seedUsage } from "./helpers/seed";
+import { builderPresets } from "@/models/builder-preset";
 
 import * as campaignsRoute from "@/app/api/agent/preorders/campaigns/route";
 import * as campaignRoute from "@/app/api/agent/preorders/campaigns/[id]/route";
@@ -59,14 +57,14 @@ async function call(mod: Handler, url: string, params: Record<string, string> = 
 
 beforeAll(async () => {
   process.env.AGENT_READ_TOKEN = TOKEN;
-  await startMongo();
+  await startDb();
 });
 afterAll(async () => {
   delete process.env.AGENT_READ_TOKEN;
-  await stopMongo();
+  await stopDb();
 });
 beforeEach(async () => {
-  await clearMongo();
+  await clearDb();
   vi.clearAllMocks();
 });
 
@@ -92,29 +90,29 @@ function snapshot(net: number) {
 
 async function seedPreorders() {
   const c = baseCampaign();
-  const open = await PreorderCampaign.create({
+  const open = await create(campaigns, {
     title: "Season 27", season: "SS27", currency: "EUR", status: "open", deadline: new Date("2027-01-31"), rrpPricelist: "RRP", partnerPricelist: "Partner",
     tabs: c.tabs, shareToken: SHARE_TOKEN,
     markets: [{ id: "m1", name: "Slovenia", color: "emerald", countries: ["SI"], kinds: [], config: { currency: "EUR" } }],
     customerRules: [{ partnerMkId: "p2", partnerName: "Beta d.o.o.", marketId: "m1", config: { minOrderAmount: 500 }, note: "VIP" }],
     vatOverrides: [{ iso: "SI", rate: 22 }],
   });
-  const draftCampaign = await PreorderCampaign.create({ title: "Old draft", currency: "EUR", status: "draft", tabs: [], shareToken: "another-secret" });
+  const draftCampaign = await create(campaigns, { title: "Old draft", currency: "EUR", status: "draft", tabs: [], shareToken: "another-secret" });
   const base = { campaignId: open._id, status: "submitted" as const };
-  const s1 = await PreorderSubmission.create({
+  const s1 = await create(submissions, {
     ...base, partnerMkId: "p1", partnerName: "Alpha Surf", partnerEmail: "alpha@example.com", lines: [{ rowId: "s1", code: "SKU-s1", qty: 2 }],
     totals: { qty: 2, amount: 200, discount: 0 }, submittedAt: new Date("2026-10-01"), submitSource: "customer",
     snapshot: snapshot(200) as never, mkSalesOrder: { mkId: "mk-1", countCode: "PP-1" }, mkOrder: { state: "created", buyerOrder: "T4Ax.1", attempts: 1 }, resultPublishedToCustomer: true,
   });
-  await PreorderSubmission.create({
+  await create(submissions, {
     ...base, status: "confirmed", partnerMkId: "p2", partnerName: "Beta d.o.o.", partnerEmail: "beta@example.com", lines: [{ rowId: "s1", code: "SKU-s1", qty: 3 }],
     totals: { qty: 3, amount: 300, discount: 15 }, submittedAt: new Date("2026-10-02"), snapshot: snapshot(285) as never,
     mkOrder: { state: "failed", attempts: 2, lastError: "MK down" },
   });
-  await PreorderSubmission.create({
+  await create(submissions, {
     ...base, status: "draft", partnerMkId: "p3", partnerName: "Gamma", lines: [{ rowId: "m1", code: "SKU-m1", qty: 4 }], totals: { qty: 4, amount: 200, discount: 0 },
   });
-  await PreorderAccess.create({ campaignId: open._id, partnerMkId: "p4", partnerName: "Delta", grantedAt: new Date() });
+  await create(accessGrants, { campaignId: open._id, partnerMkId: "p4", partnerName: "Delta", grantedAt: new Date() });
   return { open, draftCampaign, s1 };
 }
 
@@ -164,7 +162,7 @@ describe("GET /api/agent/preorders/campaigns/:id", () => {
   });
 
   it("404 {error} for an unknown or invalid id", async () => {
-    const a = await call(campaignRoute, "/x", { id: String(new Types.ObjectId()) });
+    const a = await call(campaignRoute, "/x", { id: newId() });
     expect(a.status).toBe(404);
     expect(a.body).toEqual({ error: expect.any(String) });
     expect((await call(campaignRoute, "/x", { id: "nope" })).status).toBe(404);
@@ -220,14 +218,14 @@ describe("GET /api/agent/preorders/submissions/:id", () => {
 
   it("a draft without a snapshot is priced from the current sheet", async () => {
     await seedPreorders();
-    const draft = await PreorderSubmission.findOne({ partnerMkId: "p3" }).exec();
+    const draft = await get(submissions, { partnerMkId: "p3" });
     const { body } = await call(submissionRoute, "/x", { id: String(draft!._id) });
     expect(body.lines).toEqual([expect.objectContaining({ code: "SKU-m1", name: "Product m1", qty: 4, unitPrice: 50, lineNet: 200, priceSource: "current-sheet" })]);
     expect(body.pricing.source).toBe("none");
   });
 
   it("404 for an unknown id", async () => {
-    expect((await call(submissionRoute, "/x", { id: String(new Types.ObjectId()) })).status).toBe(404);
+    expect((await call(submissionRoute, "/x", { id: newId() })).status).toBe(404);
   });
 });
 
@@ -244,9 +242,9 @@ describe("GET /api/agent/customers and /portal-agents", () => {
       cust("p2", "Beta d.o.o."),
       cust("p9", "Zulu GmbH", { countryIso: "DE", address: { city: "Berlin", countryRaw: "Nemčija" } }),
     ]) {
-      await MkCustomer.create(c as never);
+      await create(mkCustomers, c as never);
     }
-    await PortalAgent.create({ partnerMkId: "p1", partnerName: "Alpha Surf", clients: [{ partnerMkId: "p2", partnerName: "Beta d.o.o." }], note: "rep for Beta" });
+    await create(portalAgents, { partnerMkId: "p1", partnerName: "Alpha Surf", clients: [{ partnerMkId: "p2", partnerName: "Beta d.o.o." }], note: "rep for Beta" });
   });
 
   it("joins agents and preorder activity, with the sync state", async () => {
@@ -290,14 +288,15 @@ describe("GET /api/agent/ai-usage", () => {
       { user_id: "u|2", email: "bor@example.com", name: "Bor" },
       { user_id: "dev|1", email: "dev@example.com", name: "Dev" },
     ]);
-    await UserUsage.create([
+    await seedUsage([
       { userId: "u|1", modelId: "claude-a", inputTokens: 100, outputTokens: 10, conversationCount: 2, totalCostUsd: 1.5 },
       { userId: "u|1", modelId: "claude-b", inputTokens: 50, outputTokens: 5, conversationCount: 1, totalCostUsd: 0.5 },
       { userId: "u|2", modelId: "claude-a", inputTokens: 10, outputTokens: 1, conversationCount: 1, totalCostUsd: 0.25 },
       { userId: "dev|1", modelId: "claude-a", inputTokens: 9999, outputTokens: 9999, conversationCount: 99, totalCostUsd: 99 },
     ]);
-    await UserLimit.create({ userId: "u|1", limitUsd: 20, period: "monthly", currentSpendUsd: 2 });
-    await Conversation.create([{ userId: "u|1" }, { userId: "u|2" }]);
+    await seedLimit({ userId: "u|1", limitUsd: 20, period: "monthly", currentSpendUsd: 2 });
+    await seedConversation({ userId: "u|1" });
+    await seedConversation({ userId: "u|2" });
   });
 
   it("totals, by model and by user without dev users", async () => {
@@ -377,12 +376,12 @@ describe("GET /api/agent/partners", () => {
 describe("GET /api/agent/builder-presets", () => {
   it("returns configs with parsed ratings, without notes / history", async () => {
     const actor = { id: "auth0|x", name: "X", email: "x@example.com" };
-    await BuilderPreset.create({
+    await create(builderPresets, {
       userId: "auth0|x", builder: "radar-chart", name: "4Wave 2027", updatedBy: actor,
       notes: [{ author: actor, text: "internal note" }],
       config: { mode: "compare", axes: ["Lowend", "Highend", "Control"], values: [1, 2, 3], datasets: [{ name: "4Wave FLOW HD", values: [90, 70, 80] }, { name: "4Wave FLASH HD", values: [60, 100, 75] }] },
     });
-    await BuilderPreset.create({
+    await create(builderPresets, {
       userId: "auth0|x", builder: "range-bars", name: "Feel 2027", updatedBy: actor,
       config: {
         mode: "compare",

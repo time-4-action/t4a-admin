@@ -1,7 +1,7 @@
 import { agentError, agentJson, agentWriteRoute, type AgentActor } from "@/lib/agent-api";
 import { getAgentSubmission } from "@/lib/agent-preorders";
 import { patchSubmission, publishSubmission, registerSubmissionOrder } from "@/lib/preorder-admin";
-import { connectDB, PreorderSubmission, toObjectId } from "@/lib/preorder";
+import { findSubmission } from "@/lib/preorder";
 import type { SubmitActor } from "@/lib/preorder-mk";
 
 export const runtime = "nodejs";
@@ -37,6 +37,8 @@ function submitActor(a: AgentActor): SubmitActor {
 //   • unlock { note? } — only a submitted / confirmed preorder (409 otherwise). An
 //     attached MK order is detached (moved to history, NOT deleted in Metakocka),
 //     `note` is stored as the detach reason. 409 while a registration is in flight.
+//     After a failed registration Metakocka is asked first: 409 when it has the order
+//     after all (linked now, unlock again), 502 when it does not answer.
 //   • dismiss-unlock-request — 409 when there is no open request.
 // → 200 with the submission in the shape of GET /api/agent/preorders/submissions/:id.
 export const POST = agentWriteRoute<Ctx>(async (w, { params }) => {
@@ -56,9 +58,7 @@ export const POST = agentWriteRoute<Ctx>(async (w, { params }) => {
   }
   if (details.length) return agentError("invalid request", 400, details);
 
-  if (!toObjectId(id)) return agentError("submission not found", 404);
-  await connectDB();
-  const doc = await PreorderSubmission.findById(id).exec();
+  const doc = await findSubmission(id);
   if (!doc) return agentError("submission not found", 404);
   const actor = submitActor(w.actor);
 

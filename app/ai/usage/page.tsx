@@ -2,6 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { ChatUnavailableNotice } from "@/components/chat-unavailable";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { useCurrency } from "@/lib/currency-context";
@@ -41,6 +42,7 @@ export default function UsagePage() {
   const router = useRouter();
   const [rows, setRows] = useState<Row[]>([]);
   const [loading, setLoading] = useState(true);
+  const [unavailable, setUnavailable] = useState(false);
   const [emailFilter, setEmailFilter] = useState("");
   const [selectedModels, setSelectedModels] = useState<string[]>([]);
   const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
@@ -51,7 +53,10 @@ export default function UsagePage() {
 
   useEffect(() => {
     fetch("/api/admin/usage")
-      .then((r) => r.json())
+      .then((r) => {
+        setUnavailable(r.status === 503);
+        return r.json();
+      })
       .then((data) => { if (Array.isArray(data)) setRows(data); })
       .finally(() => setLoading(false));
   }, []);
@@ -148,6 +153,11 @@ export default function UsagePage() {
           )}
         </div>
       </header>
+      {unavailable && (
+        <div className="px-4 md:px-8 pt-4">
+          <ChatUnavailableNotice />
+        </div>
+      )}
 
       <div className="flex-1 overflow-y-auto p-4 md:p-8 space-y-5">
         {/* Summary strip */}
@@ -221,7 +231,7 @@ export default function UsagePage() {
               </Table>
             </div>
           </>
-        ) : filtered.length === 0 ? (
+        ) : unavailable ? null : filtered.length === 0 ? (
           <div className="border border-border rounded-xl py-20 text-center text-[13px] text-muted-foreground">
             No rows match the current filters.
           </div>

@@ -17,7 +17,9 @@
 // exists); `mkOrder` is the registration STATE. They are separate so a pending attempt
 // never has to satisfy the reference's `required` fields — every later doc.save()
 // on the legacy PATCH path still validates.
-import mongoose, { Schema, Document, Model, Types } from "mongoose";
+import { getSql, toId } from "@/lib/db";
+import { boolean, date, list, number, record, text, textMap } from "@/lib/schema";
+import { defineTable } from "@/lib/table";
 import type { SubmissionStatus, LineStatus, MkOrderState, ConfigSource } from "@/types/preorder";
 import type { IPreorderTier } from "@/models/preorder-campaign";
 
@@ -127,15 +129,16 @@ export interface ICommercialSnapshot {
     minOrderAmount: ConfigSource;
     vat?: ConfigSource;
     priceMode?: ConfigSource;
-    tiers: Map<string, ConfigSource> | Record<string, ConfigSource>;
+    tiers: Record<string, ConfigSource>;
   };
   tabs: { tabId: string; tabName: string; tiers: IPreorderTier[] }[];
   lines: ISnapshotLine[];
   pricing?: ISnapshotPricing | null;
 }
 
-export interface IPreorderSubmission extends Document {
-  campaignId: Types.ObjectId;
+export interface IPreorderSubmission {
+  _id: string;
+  campaignId: string;
   partnerMkId: string;
   partnerName: string;
   partnerEmail?: string;
@@ -170,255 +173,174 @@ export interface IPreorderSubmission extends Document {
   updatedAt: Date;
 }
 
-const LineSchema = new Schema<ISubmissionLine>(
-  {
-    rowId: { type: String, required: true },
-    code: { type: String, required: true },
-    qty: { type: Number, required: true, min: 0 },
-    confirmedQty: { type: Number, default: null },
-    lineStatus: {
-      type: String,
-      enum: ["pending", "confirmed", "backorder", "cancelled"],
-      default: "pending",
-    },
-  },
-  { _id: false },
+const orNull = { default: null };
+const need = { required: true };
+const zero = { default: 0 };
+const campaignSource = text({ default: "campaign" });
+
+const line = record({
+  rowId: text(need),
+  code: text(need),
+  qty: number({ ...need, min: 0 }),
+  confirmedQty: number(orNull),
+  lineStatus: text({ default: "pending", oneOf: ["pending", "confirmed", "backorder", "cancelled"] }),
+});
+
+const terms = record({
+  invoiceAddress: text(),
+  shippingAddress: text(),
+  country: text(),
+  phone: text(),
+  deliveryDate: date(orNull),
+  comment: text(),
+});
+
+const totals = record({ qty: number(zero), amount: number(zero), discount: number(zero), net: number(zero) });
+
+const salesOrderRef = record(
+  { mkId: text(need), countCode: text(need), totalPrice: text(orNull), createdAt: date(orNull), createdBy: text(orNull) },
+  { default: null },
 );
 
-const TermsSchema = new Schema<IPreorderTerms>(
+const mkOrder = record(
   {
-    invoiceAddress: { type: String },
-    shippingAddress: { type: String },
-    country: { type: String },
-    phone: { type: String },
-    deliveryDate: { type: Date, default: null },
-    comment: { type: String },
+    state: text({ oneOf: ["pending", "created", "failed"] }),
+    buyerOrder: text(orNull),
+    attempts: number(zero),
+    lastError: text(orNull),
+    lastAttemptAt: date(orNull),
+    lockedAt: date(orNull),
+    lastSeen: record(
+      { at: date(need), sumAll: text(orNull), statusDesc: text(orNull), lineQty: number(zero), hash: text({ default: "" }) },
+      { default: null },
+    ),
   },
-  { _id: false },
+  { default: null },
 );
 
-const SalesOrderRefSchema = new Schema<ISalesOrderRef>(
+const detachedOrder = record({
+  mkId: text(need),
+  countCode: text({ default: "" }),
+  buyerOrder: text(orNull),
+  detachedAt: date(need),
+  detachedBy: text(orNull),
+  deletedInMk: boolean({ default: false }),
+  reason: text(orNull),
+});
+
+const snapshotLine = record({
+  rowId: text(need),
+  code: text(need),
+  name: text({ default: "" }),
+  variantLabel: text(orNull),
+  image: text(orNull),
+  tabId: text(need),
+  tabName: text({ default: "" }),
+  groupId: text(need),
+  groupName: text({ default: "" }),
+  qty: number(need),
+  unitPrice: number(need),
+  rrp: number(orNull),
+  partnerPrice: number(orNull),
+  taxCode: text(orNull),
+  priceSource: text({ default: "sheet", oneOf: ["sheet", "manual", "book", "fallback", "rrp"] }),
+  fixedPrice: boolean({ default: false }),
+  tierPct: number(orNull),
+  unitNet: number(orNull),
+  unitVat: number(orNull),
+  unitGross: number(orNull),
+  lineNet: number(orNull),
+  lineVat: number(orNull),
+  lineGross: number(orNull),
+});
+
+const snapshot = record(
   {
-    mkId: { type: String, required: true },
-    countCode: { type: String, required: true },
-    totalPrice: { type: String, default: null },
-    createdAt: { type: Date, default: null },
-    createdBy: { type: String, default: null },
+    resolvedAt: date(need),
+    countryIso: text(orNull),
+    market: record({ id: text(), name: text() }, { default: null }),
+    marketSource: text(orNull),
+    partnerPricelist: text(orNull),
+    currency: text(need),
+    deadline: date(orNull),
+    note: text(orNull),
+    sources: record({
+      pricelist: campaignSource,
+      currency: campaignSource,
+      deadline: campaignSource,
+      note: campaignSource,
+      minOrderAmount: campaignSource,
+      vat: campaignSource,
+      priceMode: campaignSource,
+      tiers: textMap,
+    }),
+    tabs: list(
+      record({
+        tabId: text(need),
+        tabName: text({ default: "" }),
+        tiers: list(record({ id: text(need), name: text({ default: "" }), minAmount: number(zero), discountPct: number(zero) })),
+      }),
+    ),
+    lines: list(snapshotLine),
+    pricing: record(
+      {
+        kind: text({ ...need, oneOf: ["business", "person"] }),
+        basis: text({ ...need, oneOf: ["partner", "rrp"] }),
+        countryIso: text(orNull),
+        vatRate: number(need),
+        vatSource: text({ ...need, oneOf: ["campaign", "global", "fallback", "zero-rated", "exempt", "market", "customer"] }),
+        mkTaxCode: text(orNull),
+        rrpDiscountPct: number(orNull),
+        totals: record({ net: number(zero), vat: number(zero), gross: number(zero) }),
+      },
+      { default: null },
+    ),
   },
-  { _id: false },
+  { default: null },
 );
 
-// Nothing here is `required`: the sync state is written with $set from the
-// atomic transitions in lib/preorder-submit.ts / lib/preorder-mk.ts.
-const MkOrderSyncSchema = new Schema<IMkOrderSync>(
+export const submissions = defineTable<IPreorderSubmission>(
+  "preorder_submissions",
   {
-    state: { type: String, enum: ["pending", "created", "failed"] },
-    buyerOrder: { type: String, default: null },
-    attempts: { type: Number, default: 0 },
-    lastError: { type: String, default: null },
-    lastAttemptAt: { type: Date, default: null },
-    lockedAt: { type: Date, default: null },
-    lastSeen: {
-      type: new Schema(
-        {
-          at: { type: Date, required: true },
-          sumAll: { type: String, default: null },
-          statusDesc: { type: String, default: null },
-          lineQty: { type: Number, default: 0 },
-          hash: { type: String, default: "" },
-        },
-        { _id: false },
-      ),
-      default: null,
-    },
+    campaignId: text(need),
+    partnerMkId: text(need),
+    partnerName: text(need),
+    partnerEmail: text(),
+    status: text({ default: "draft", oneOf: ["draft", "submitted", "confirmed", "closed"] }),
+    terms,
+    lines: list(line),
+    totals,
+    confirmedTotals: totals,
+    submittedAt: date(orNull),
+    firstSubmittedAt: date(orNull),
+    submitRevision: number(zero),
+    seq: number({ default: 1 }),
+    submitSource: text(orNull),
+    submittedBy: text(orNull),
+    unlockRequestNote: text(orNull),
+    unlockRequestedAt: date(orNull),
+    mkSalesOrder: salesOrderRef,
+    mkOrder,
+    mkSalesOrderHistory: list(detachedOrder),
+    resultPublishedToCustomer: boolean({ default: false }),
+    resultPublishedAt: date(orNull),
+    resultPublishedBy: text(orNull),
+    publishedHash: text(orNull),
+    snapshot,
   },
-  { _id: false },
+  { terms: "jsonb", lines: "jsonb", totals: "jsonb", confirmedTotals: "jsonb", mkSalesOrder: "jsonb", mkOrder: "jsonb", mkSalesOrderHistory: "jsonb", snapshot: "jsonb" },
 );
 
-const DetachedOrderSchema = new Schema<IDetachedOrder>(
-  {
-    mkId: { type: String, required: true },
-    countCode: { type: String, default: "" },
-    buyerOrder: { type: String, default: null },
-    detachedAt: { type: Date, required: true },
-    detachedBy: { type: String, default: null },
-    deletedInMk: { type: Boolean, default: false },
-    reason: { type: String, default: null },
-  },
-  { _id: false },
-);
+/** One preorder; null for an unknown or malformed id. */
+export async function findSubmission(id: string): Promise<IPreorderSubmission | null> {
+  const key = toId(id);
+  return key ? submissions.findById(key) : null;
+}
 
-const SnapshotTierSchema = new Schema<IPreorderTier>(
-  {
-    id: { type: String, required: true },
-    name: { type: String, default: "" },
-    minAmount: { type: Number, default: 0 },
-    discountPct: { type: Number, default: 0 },
-  },
-  { _id: false },
-);
-
-const SnapshotLineSchema = new Schema<ISnapshotLine>(
-  {
-    rowId: { type: String, required: true },
-    code: { type: String, required: true },
-    name: { type: String, default: "" },
-    variantLabel: { type: String, default: null },
-    image: { type: String, default: null },
-    tabId: { type: String, required: true },
-    tabName: { type: String, default: "" },
-    groupId: { type: String, required: true },
-    groupName: { type: String, default: "" },
-    qty: { type: Number, required: true },
-    unitPrice: { type: Number, required: true },
-    rrp: { type: Number, default: null },
-    partnerPrice: { type: Number, default: null },
-    taxCode: { type: String, default: null },
-    priceSource: { type: String, enum: ["sheet", "manual", "book", "fallback", "rrp"], default: "sheet" },
-    fixedPrice: { type: Boolean, default: false },
-    tierPct: { type: Number, default: null },
-    unitNet: { type: Number, default: null },
-    unitVat: { type: Number, default: null },
-    unitGross: { type: Number, default: null },
-    lineNet: { type: Number, default: null },
-    lineVat: { type: Number, default: null },
-    lineGross: { type: Number, default: null },
-  },
-  { _id: false },
-);
-
-const SnapshotPricingSchema = new Schema<ISnapshotPricing>(
-  {
-    kind: { type: String, enum: ["business", "person"], required: true },
-    basis: { type: String, enum: ["partner", "rrp"], required: true },
-    countryIso: { type: String, default: null },
-    vatRate: { type: Number, required: true },
-    vatSource: { type: String, enum: ["campaign", "global", "fallback", "zero-rated", "exempt", "market", "customer"], required: true },
-    mkTaxCode: { type: String, default: null },
-    rrpDiscountPct: { type: Number, default: null },
-    totals: {
-      type: new Schema(
-        {
-          net: { type: Number, default: 0 },
-          vat: { type: Number, default: 0 },
-          gross: { type: Number, default: 0 },
-        },
-        { _id: false },
-      ),
-      default: () => ({}),
-    },
-  },
-  { _id: false },
-);
-
-const SnapshotSchema = new Schema<ICommercialSnapshot>(
-  {
-    resolvedAt: { type: Date, required: true },
-    countryIso: { type: String, default: null },
-    market: {
-      type: new Schema({ id: { type: String }, name: { type: String } }, { _id: false }),
-      default: null,
-    },
-    marketSource: { type: String, default: null },
-    partnerPricelist: { type: String, default: null },
-    currency: { type: String, required: true },
-    deadline: { type: Date, default: null },
-    note: { type: String, default: null },
-    sources: {
-      type: new Schema(
-        {
-          pricelist: { type: String, default: "campaign" },
-          currency: { type: String, default: "campaign" },
-          deadline: { type: String, default: "campaign" },
-          note: { type: String, default: "campaign" },
-          minOrderAmount: { type: String, default: "campaign" },
-          vat: { type: String, default: "campaign" },
-          priceMode: { type: String, default: "campaign" },
-          tiers: { type: Map, of: String, default: {} },
-        },
-        { _id: false },
-      ),
-      default: () => ({}),
-    },
-    tabs: {
-      type: [
-        new Schema(
-          {
-            tabId: { type: String, required: true },
-            tabName: { type: String, default: "" },
-            tiers: { type: [SnapshotTierSchema], default: [] },
-          },
-          { _id: false },
-        ),
-      ],
-      default: [],
-    },
-    lines: { type: [SnapshotLineSchema], default: [] },
-    pricing: { type: SnapshotPricingSchema, default: null },
-  },
-  { _id: false },
-);
-
-const PreorderSubmissionSchema = new Schema<IPreorderSubmission>(
-  {
-    campaignId: {
-      type: Schema.Types.ObjectId,
-      ref: "PreorderCampaign",
-      required: true,
-      index: true,
-    },
-    partnerMkId: { type: String, required: true },
-    partnerName: { type: String, required: true },
-    partnerEmail: { type: String },
-    status: {
-      type: String,
-      enum: ["draft", "submitted", "confirmed", "closed"],
-      default: "draft",
-    },
-    terms: { type: TermsSchema, default: {} },
-    lines: { type: [LineSchema], default: [] },
-    totals: {
-      qty: { type: Number, default: 0 },
-      amount: { type: Number, default: 0 },
-      discount: { type: Number, default: 0 },
-      net: { type: Number, default: 0 },
-    },
-    confirmedTotals: {
-      qty: { type: Number, default: 0 },
-      amount: { type: Number, default: 0 },
-      discount: { type: Number, default: 0 },
-      net: { type: Number, default: 0 },
-    },
-    submittedAt: { type: Date, default: null },
-    firstSubmittedAt: { type: Date, default: null },
-    submitRevision: { type: Number, default: 0 },
-    seq: { type: Number, default: 1 },
-    submitSource: { type: String, default: null },
-    submittedBy: { type: String, default: null },
-    unlockRequestNote: { type: String, default: null },
-    unlockRequestedAt: { type: Date, default: null },
-    mkSalesOrder: { type: SalesOrderRefSchema, default: null },
-    mkOrder: { type: MkOrderSyncSchema, default: null },
-    mkSalesOrderHistory: { type: [DetachedOrderSchema], default: [] },
-    resultPublishedToCustomer: { type: Boolean, default: false },
-    resultPublishedAt: { type: Date, default: null },
-    resultPublishedBy: { type: String, default: null },
-    publishedHash: { type: String, default: null },
-    snapshot: { type: SnapshotSchema, default: null },
-  },
-  { timestamps: true },
-);
-
-// One document per preorder slot — also the lock for the submit transition. Replaced
-// the old unique (campaignId, partnerMkId) index; ensureSubmissionSlots() in
-// lib/preorder.ts backfills `seq` and drops the old index on existing databases.
-PreorderSubmissionSchema.index({ campaignId: 1, partnerMkId: 1, seq: 1 }, { unique: true });
-// Documents/Orders exclusion: a partner's registered-but-unpublished orders.
-PreorderSubmissionSchema.index({ partnerMkId: 1, "mkOrder.state": 1 });
-PreorderSubmissionSchema.index({ "mkSalesOrder.mkId": 1 }, { sparse: true });
-PreorderSubmissionSchema.index({ "mkOrder.buyerOrder": 1 }, { sparse: true });
-PreorderSubmissionSchema.index({ "mkSalesOrderHistory.mkId": 1 }, { sparse: true });
-
-export const PreorderSubmission: Model<IPreorderSubmission> =
-  mongoose.models.PreorderSubmission ??
-  mongoose.model<IPreorderSubmission>("PreorderSubmission", PreorderSubmissionSchema);
+/** Set whole fields of a preorder, whatever its state. Null when it no longer exists. */
+export async function updateSubmission(id: string, set: Partial<IPreorderSubmission>): Promise<IPreorderSubmission | null> {
+  const sql = getSql();
+  const values = { ...submissions.columns(sql, submissions.cast(set)), updatedAt: new Date() };
+  const [r] = await sql`UPDATE preorder_submissions SET ${sql(values)} WHERE id = ${id} RETURNING *`;
+  return r ? submissions.fromRow(r) : null;
+}

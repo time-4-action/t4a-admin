@@ -1,63 +1,31 @@
-import { connectDB } from "@/lib/mongodb";
-import { UserUsage } from "@/models/user-usage";
-import { Conversation } from "@/models/conversation";
+import { CHAT_UNAVAILABLE, chatOrNull, countConversations, listUsage, startOfToday } from "@/lib/chat-db";
 import { listAllUsers } from "@/lib/auth0-mgmt";
 import { getDevUserIds } from "@/lib/dev-users";
 import { NextResponse } from "next/server";
 
 export async function GET() {
-  await connectDB();
-
-  const [auth0Users, devUserIds] = await Promise.all([
+  const [auth0Users, devUserIds, chat] = await Promise.all([
     listAllUsers(),
     getDevUserIds(),
+    chatOrNull(Promise.all([listUsage(), countConversations({ since: startOfToday() })])),
   ]);
+  if (!chat) return NextResponse.json(CHAT_UNAVAILABLE, { status: 503 });
   const emailMap = Object.fromEntries(auth0Users.map((u: any) => [u.user_id, u.email]));
 
-  const devIdList = [...devUserIds];
-  const excludeDevFilter = devIdList.length > 0 ? [{ $match: { userId: { $nin: devIdList } } }] : [];
+  const [allUsage, convToday] = chat;
+  const usage = allUsage.filter((u) => !devUserIds.has(u.userId));
+  const costBy = (key: "userId" | "modelId") => {
+    const sums = new Map<string, number>();
+    for (const u of usage) sums.set(u[key], (sums.get(u[key]) ?? 0) + u.totalCostUsd);
+    return [...sums].sort((a, b) => b[1] - a[1]);
+  };
+  const byUser = costBy("userId");
 
-  const [usageAgg, byModel, convToday, byUserAgg] = await Promise.all([
-    UserUsage.aggregate([
-      ...excludeDevFilter,
-      {
-        $group: {
-          _id: null,
-          totalCostUsd: { $sum: "$totalCostUsd" },
-          activeUsers:  { $addToSet: "$userId" },
-          inputTokens:  { $sum: "$inputTokens" },
-          outputTokens: { $sum: "$outputTokens" },
-        },
-      },
-    ]),
-    UserUsage.aggregate([
-      ...excludeDevFilter,
-      { $group: { _id: "$modelId", costUsd: { $sum: "$totalCostUsd" } } },
-      { $project: { modelId: "$_id", costUsd: 1, _id: 0 } },
-      { $sort: { costUsd: -1 } },
-    ]),
-    Conversation.countDocuments({
-      createdAt: { $gte: new Date(new Date().setHours(0, 0, 0, 0)) },
-    }),
-    UserUsage.aggregate([
-      ...excludeDevFilter,
-      { $group: { _id: "$userId", costUsd: { $sum: "$totalCostUsd" } } },
-      { $sort: { costUsd: -1 } },
-    ]),
-  ]);
-
-  const byUser = byUserAgg.slice(0, 10).map((u: any) => ({
-    userId: u._id,
-    name: emailMap[u._id] ?? u._id,
-    costUsd: u.costUsd,
-  }));
-
-  const agg = usageAgg[0] ?? {};
   return NextResponse.json({
-    totalCostUsd: agg.totalCostUsd ?? 0,
-    activeUsers:  (agg.activeUsers ?? []).length,
+    totalCostUsd: usage.reduce((sum, u) => sum + u.totalCostUsd, 0),
+    activeUsers: byUser.length,
     convToday,
-    byUser,
-    byModel,
+    byUser: byUser.slice(0, 10).map(([userId, costUsd]) => ({ userId, name: emailMap[userId] ?? userId, costUsd })),
+    byModel: costBy("modelId").map(([modelId, costUsd]) => ({ modelId, costUsd })),
   });
 }

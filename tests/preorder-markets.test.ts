@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { startMongo, stopMongo, clearMongo } from "./helpers/mongo";
+import { startDb, stopDb, clearDb, create, get } from "./helpers/db";
 import { baseCampaign } from "./helpers/fixtures";
-import { PreorderCampaign, type IPreorderCampaign } from "@/models/preorder-campaign";
-import { MkCustomer } from "@/models/mk-customer";
+import { campaigns, type IPreorderCampaign } from "@/models/preorder-campaign";
+import { mkCustomers } from "@/models/mk-customer";
 import { assignCountries, deleteCustomerRule, deleteMarket, reorderMarkets, replaceMarkets, upsertCustomerRule, upsertMarket } from "@/lib/preorder-markets";
 import { toCampaignAdminView } from "@/lib/preorder";
 import { updateMkCustomerManual, upsertMkCustomer, effectiveCountryIso } from "@/lib/mk-customers";
@@ -10,12 +10,12 @@ import { resolveEffectiveCampaign } from "@/lib/preorder-effective";
 
 async function makeCampaign(): Promise<IPreorderCampaign> {
   const c = baseCampaign();
-  return PreorderCampaign.create({ title: c.title, currency: "EUR", status: "open", partnerPricelist: "Partner", tabs: c.tabs });
+  return create(campaigns, { title: c.title, currency: "EUR", status: "open", partnerPricelist: "Partner", tabs: c.tabs });
 }
 
-beforeAll(startMongo);
-afterAll(stopMongo);
-beforeEach(clearMongo);
+beforeAll(startDb);
+afterAll(stopDb);
+beforeEach(clearDb);
 
 describe("markets configuration", () => {
   it("allows a country in several markets — priority (order) decides", async () => {
@@ -25,13 +25,13 @@ describe("markets configuration", () => {
       { name: "Alpine", countries: ["AT", "CH"], config: {} },
     ]);
     expect(Array.isArray(res)).toBe(true);
-    const view = toCampaignAdminView((await PreorderCampaign.findById(doc._id).exec())!);
+    const view = toCampaignAdminView((await get(campaigns, doc._id)));
     expect(view.markets.map((m) => m.name)).toEqual(["DACH", "Alpine"]);
     const at = resolveEffectiveCampaign(view, { partnerMkId: "p", countryIso: "AT", countrySource: "mk" });
     expect(at.effective.market?.name).toBe("DACH");
     const ok = await reorderMarkets(doc, [view.markets[1].id, view.markets[0].id]);
     expect(ok).toBe(true);
-    const view2 = toCampaignAdminView((await PreorderCampaign.findById(doc._id).exec())!);
+    const view2 = toCampaignAdminView((await get(campaigns, doc._id)));
     expect(resolveEffectiveCampaign(view2, { partnerMkId: "p", countryIso: "AT", countrySource: "mk" }).effective.market?.name).toBe("Alpine");
     const bad = await reorderMarkets(doc, [view.markets[0].id]);
     expect(bad !== true && bad.status).toBe(400);
@@ -43,7 +43,7 @@ describe("markets configuration", () => {
       { name: "SI companies", countries: ["SI"], kinds: ["business"], config: { currency: "EUR" } },
       { name: "Individuals", countries: [], kinds: ["person"], config: { currency: "CHF" } },
     ]);
-    const view = toCampaignAdminView((await PreorderCampaign.findById(doc._id).exec())!);
+    const view = toCampaignAdminView((await get(campaigns, doc._id)));
     expect(view.markets[0].kinds).toEqual(["business"]);
     const company = resolveEffectiveCampaign(view, { partnerMkId: "c", countryIso: "SI", countrySource: "mk", kind: "business" });
     expect(company.effective.market?.name).toBe("SI companies");
@@ -59,7 +59,7 @@ describe("markets configuration", () => {
     const doc = await makeCampaign();
     const m = await upsertMarket(doc, { name: "M", countries: ["SI"], config: { currency: "CHF", note: null, tiersByTab: [{ tabId: "tab-sails", tiers: [] }], hiddenIds: [] } });
     if ("error" in m) throw new Error(m.error);
-    const fresh = (await PreorderCampaign.findById(doc._id).exec())!;
+    const fresh = (await get(campaigns, doc._id));
     const view = toCampaignAdminView(fresh).markets[0];
     expect(view.config).toEqual({ currency: "CHF", note: null, tiersByTab: [{ tabId: "tab-sails", tiers: [] }], hiddenIds: [] });
     expect("partnerPricelist" in view.config).toBe(false);
@@ -128,12 +128,12 @@ describe("customer directory", () => {
 
   it("upsert resolves the country and never touches admin-owned fields", async () => {
     await upsertMkCustomer(partner);
-    let doc = (await MkCustomer.findOne({ partnerMkId: "p9" }).exec())!;
+    let doc = (await get(mkCustomers, { partnerMkId: "p9" }));
     expect(doc.countryIso).toBe("SI");
     expect(doc.countrySource).toBe("mk");
     await updateMkCustomerManual("p9", { manualGeo: { lat: 46.05, lng: 14.5 }, countryIsoManual: "at" }, "admin");
     await upsertMkCustomer({ ...partner, name: "Shop 9 renamed" });
-    doc = (await MkCustomer.findOne({ partnerMkId: "p9" }).exec())!;
+    doc = (await get(mkCustomers, { partnerMkId: "p9" }));
     expect(doc.name).toBe("Shop 9 renamed");
     expect(doc.manualGeo?.lat).toBe(46.05);
     expect(doc.countryIsoManual).toBe("AT");
@@ -142,10 +142,10 @@ describe("customer directory", () => {
 
   it("throttled upsert skips a fresh record", async () => {
     await upsertMkCustomer(partner);
-    const first = (await MkCustomer.findOne({ partnerMkId: "p9" }).exec())!;
+    const first = (await get(mkCustomers, { partnerMkId: "p9" }));
     await new Promise((r) => setTimeout(r, 5));
     await upsertMkCustomer({ ...partner, name: "Changed" }, { throttleMs: 60_000 });
-    const second = (await MkCustomer.findOne({ partnerMkId: "p9" }).exec())!;
+    const second = (await get(mkCustomers, { partnerMkId: "p9" }));
     expect(second.name).toBe("Shop 9");
     expect(second.mkSyncedAt.getTime()).toBe(first.mkSyncedAt.getTime());
   });

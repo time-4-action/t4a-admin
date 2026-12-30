@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { resolvePortalAccount } from "@/lib/portal";
-import { connectDB, PreorderCampaign, toObjectId, toPortalSubmissionView, partnerHasCampaignAccess } from "@/lib/preorder";
+import { findCampaign, toId, toPortalSubmissionView, partnerHasCampaignAccess } from "@/lib/preorder";
 import { saveOrSubmitPreorder } from "@/lib/preorder-submit";
 import { defaultTermsFromPartner } from "@/lib/preorder-terms";
 import type { PreorderTerms } from "@/types/preorder";
@@ -30,12 +30,11 @@ export async function POST(request: Request) {
   const { partner, account } = resolved;
 
   const campaignId = (body.campaignId || "").trim();
-  if (!toObjectId(campaignId)) {
+  if (!toId(campaignId)) {
     return NextResponse.json({ error: "invalid campaign" }, { status: 400 });
   }
 
-  await connectDB();
-  const campaignDoc = await PreorderCampaign.findById(campaignId).exec();
+  const campaignDoc = await findCampaign(campaignId);
   if (!campaignDoc || campaignDoc.status !== "open") {
     return NextResponse.json({ error: "campaign not open" }, { status: 404 });
   }
@@ -48,7 +47,7 @@ export async function POST(request: Request) {
 
   const result = await saveOrSubmitPreorder({
     campaignDoc,
-    submissionId: typeof body.submissionId === "string" && toObjectId(body.submissionId) ? body.submissionId : null,
+    submissionId: toId(body.submissionId),
     partner: { mkId: partner.mkId, name: partner.name, email: partner.emails?.[0], mk: partner },
     quantities: body.quantities ?? {},
     // Identity + addresses are Metakocka's, never the browser's: only the requested

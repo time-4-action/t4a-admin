@@ -1,11 +1,6 @@
 import { NextResponse } from "next/server";
-import mongoose from "mongoose";
-import { connectDB } from "@/lib/mongodb";
-import {
-  BuilderPreset,
-  MAX_PRESET_VERSIONS,
-  type IBuilderPreset,
-} from "@/models/builder-preset";
+import { toId } from "@/lib/db";
+import { builderPresets, findPreset, MAX_PRESET_VERSIONS } from "@/models/builder-preset";
 import { sessionActor, detailView, snapshotCurrent } from "../../helpers";
 
 export const runtime = "nodejs";
@@ -20,26 +15,23 @@ export async function POST(request: Request, { params }: RouteParams) {
   if (!actor) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { id } = await params;
-  if (!mongoose.isValidObjectId(id))
-    return NextResponse.json({ error: "Not found" }, { status: 404 });
 
   const body = (await request.json().catch(() => ({}))) as { versionId?: string };
-  const versionId = String(body.versionId ?? "");
-  if (!mongoose.isValidObjectId(versionId))
+  const versionId = toId(body.versionId);
+  if (!versionId)
     return NextResponse.json({ error: "versionId is required" }, { status: 400 });
 
-  await connectDB();
-  const doc = (await BuilderPreset.findById(id).exec()) as IBuilderPreset | null;
+  const doc = await findPreset(id);
   if (!doc) return NextResponse.json({ error: "Not found" }, { status: 404 });
 
-  const version = doc.versions.find((v) => String(v._id) === versionId);
+  const version = doc.versions.find((v) => v._id === versionId);
   if (!version) return NextResponse.json({ error: "Version not found" }, { status: 404 });
 
-  snapshotCurrent(doc, MAX_PRESET_VERSIONS);
-  doc.config = version.config;
-  doc.versionLabel = version.label ? `Restored · ${version.label}` : "Restored version";
-  doc.markModified("config");
-  doc.updatedBy = actor;
-  await doc.save();
+  await builderPresets.edit(doc, (d) => {
+    snapshotCurrent(d, MAX_PRESET_VERSIONS);
+    d.config = version.config;
+    d.versionLabel = version.label ? `Restored · ${version.label}` : "Restored version";
+    d.updatedBy = actor;
+  });
   return NextResponse.json({ preset: detailView(doc) });
 }

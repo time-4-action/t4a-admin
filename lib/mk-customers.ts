@@ -7,8 +7,9 @@ import "server-only";
 // read helpers the Markets & Customers views use. Metakocka is touched ONLY by the
 // sync and by per-customer refreshes — never on a page render.
 
-import { connectDB } from "@/lib/mongodb";
-import { MkCustomer, MkCustomerSyncState, MK_CUSTOMER_SYNC_ID, type IMkCustomer } from "@/models/mk-customer";
+import { containsPattern, getSql, jsonParam, type Sql } from "@/lib/db";
+import { cleanText } from "@/lib/schema";
+import { mkCustomers, mkCustomerSyncState, MK_CUSTOMER_SYNC_ID, type IMkCustomer } from "@/models/mk-customer";
 import { callMetakocka, getPartnerById, mapPartnerRaw } from "@/lib/metakocka";
 import { COUNTRY_RESOLVER_VERSION, countryIsoFromPartner, countryName } from "@/lib/countries";
 import { normalizeIso } from "@/lib/countries-client";
@@ -128,12 +129,32 @@ function mkFields(p: MkPartner, now: Date) {
 // countryIsoManual) are never touched. `throttleMs` skips the write when the record
 // was synced recently (portal page loads call this on every request).
 export async function upsertMkCustomer(p: MkPartner, opts: { throttleMs?: number } = {}): Promise<void> {
-  await connectDB();
   if (opts.throttleMs) {
-    const recent = await MkCustomer.exists({ partnerMkId: p.mkId, mkSyncedAt: { $gt: new Date(Date.now() - opts.throttleMs) } });
+    const [recent] = await getSql()`SELECT 1 FROM mk_customers WHERE partner_mk_id = ${p.mkId} AND mk_synced_at > ${new Date(Date.now() - opts.throttleMs)}`;
     if (recent) return;
   }
-  await MkCustomer.updateOne({ partnerMkId: p.mkId }, { $set: mkFields(p, new Date()) }, { upsert: true }).exec();
+  await upsertPartners([p], new Date());
+}
+
+// Insert or refresh partners in one statement. `excluded` is the new row: only the
+// columns Metakocka owns are taken from it.
+async function upsertPartners(partners: MkPartner[], now: Date): Promise<void> {
+  // A partner listed twice: the last one wins (one statement cannot write a row twice).
+  const byId = new Map(partners.map((p) => [p.mkId, { partnerMkId: p.mkId, ...mkFields(p, now) }]));
+  if (byId.size === 0) return;
+  const sql = getSql();
+  await sql`
+    INSERT INTO mk_customers ${sql([...byId.values()].map((v) => mkCustomers.newRow(sql, v)))}
+    ON CONFLICT (partner_mk_id) DO UPDATE SET
+      count_code = excluded.count_code, name = excluded.name, emails = excluded.emails, phone = excluded.phone, tax_id = excluded.tax_id,
+      business_entity = excluded.business_entity, foreign_country = excluded.foreign_country, address = excluded.address,
+      country_iso = excluded.country_iso, country_source = excluded.country_source, country_resolver_version = excluded.country_resolver_version,
+      mk_synced_at = excluded.mk_synced_at, last_seen_in_mk = excluded.last_seen_in_mk, stale = excluded.stale, updated_at = excluded.updated_at`;
+}
+
+async function findByPartnerId(partnerMkId: string): Promise<IMkCustomer | null> {
+  const [row] = await getSql()`SELECT * FROM mk_customers WHERE partner_mk_id = ${partnerMkId}`;
+  return row ? mkCustomers.fromRow(row) : null;
 }
 
 // Re-read ONE partner from Metakocka into the directory.
@@ -141,13 +162,12 @@ export async function refreshMkCustomer(partnerMkId: string): Promise<IMkCustome
   const p = await getPartnerById(partnerMkId);
   if (!p) return null;
   await upsertMkCustomer(p);
-  return MkCustomer.findOne({ partnerMkId }).exec();
+  return findByPartnerId(partnerMkId);
 }
 
 export async function getMkCustomer(partnerMkId: string): Promise<IMkCustomer | null> {
-  await connectDB();
   await ensureCountriesResolved();
-  return MkCustomer.findOne({ partnerMkId }).exec();
+  return findByPartnerId(partnerMkId);
 }
 
 // ── resolver self-heal ────────────────────────────────────────────────────────
@@ -177,34 +197,24 @@ export function ensureCountriesResolved(): Promise<void> {
 }
 
 export async function reResolveCountries(): Promise<number> {
-  await connectDB();
-  const rows = await MkCustomer.find(
-    { $or: [{ countryResolverVersion: { $ne: COUNTRY_RESOLVER_VERSION } }, { countryResolverVersion: null }] },
-    { partnerMkId: 1, address: 1, foreignCountry: 1, countryIso: 1, countrySource: 1 },
-  )
-    .lean()
-    .exec();
+  const sql = getSql();
+  const rows = (
+    await sql`SELECT id, partner_mk_id, address, foreign_country FROM mk_customers WHERE country_resolver_version IS DISTINCT FROM ${COUNTRY_RESOLVER_VERSION}`
+  ).map(mkCustomers.fromRow);
   if (rows.length === 0) return 0;
-  const ops = rows.map((r) => {
+  const resolved = rows.map((r) => {
     const country = countryIsoFromPartner({
       address: { country: r.address?.countryRaw ?? undefined },
       foreignCountry: r.foreignCountry ?? undefined,
     });
-    return {
-      updateOne: {
-        filter: { partnerMkId: r.partnerMkId },
-        update: {
-          $set: {
-            countryIso: country.iso,
-            countrySource: country.source === "manual" ? null : country.source,
-            countryResolverVersion: COUNTRY_RESOLVER_VERSION,
-          },
-        },
-      },
-    };
+    return { id: r._id, iso: country.iso, source: country.source === "manual" ? null : country.source };
   });
-  for (let i = 0; i < ops.length; i += 500) await MkCustomer.bulkWrite(ops.slice(i, i + 500), { ordered: false });
-  return ops.length;
+  await sql`
+    UPDATE mk_customers c
+    SET country_iso = v.iso, country_source = v.source, country_resolver_version = ${COUNTRY_RESOLVER_VERSION}, updated_at = ${new Date()}
+    FROM jsonb_to_recordset(${jsonParam(sql, resolved)}) AS v (id text, iso text, source text)
+    WHERE c.id = v.id`;
+  return rows.length;
 }
 
 // ── full sync ─────────────────────────────────────────────────────────────────
@@ -242,8 +252,7 @@ async function fetchAllPartners(): Promise<MkPartner[]> {
 }
 
 export async function getSyncState() {
-  await connectDB();
-  const s = await MkCustomerSyncState.findById(MK_CUSTOMER_SYNC_ID).lean().exec();
+  const s = await mkCustomerSyncState.findById(MK_CUSTOMER_SYNC_ID);
   return {
     running: !!s?.running || syncGuard.running,
     startedAt: s?.startedAt ? new Date(s.startedAt).toISOString() : null,
@@ -254,45 +263,36 @@ export async function getSyncState() {
   };
 }
 
+async function setSyncState(state: Record<string, unknown>): Promise<void> {
+  const sql = getSql();
+  await sql`
+    INSERT INTO mk_customer_sync_state ${sql({ ...mkCustomerSyncState.newRow(sql, state), id: MK_CUSTOMER_SYNC_ID })}
+    ON CONFLICT (id) DO UPDATE SET ${sql({ ...mkCustomerSyncState.columns(sql, mkCustomerSyncState.cast(state)), updatedAt: new Date() })}`;
+}
+
 // Start the full sync in the background (fire-and-poll). Returns false when one is
 // already running in this process.
 export async function startMkCustomerSync(): Promise<boolean> {
-  await connectDB();
   if (syncGuard.running) return false;
   syncGuard.running = true;
   const startedAt = new Date();
-  await MkCustomerSyncState.updateOne(
-    { _id: MK_CUSTOMER_SYNC_ID },
-    { $set: { running: true, startedAt, finishedAt: null, ok: null, error: null } },
-    { upsert: true },
-  ).exec();
+  try {
+    await setSyncState({ running: true, startedAt, finishedAt: null, ok: null, error: null });
+  } catch (err) {
+    syncGuard.running = false;
+    throw err;
+  }
 
   void (async () => {
     try {
       const partners = await fetchAllPartners();
       const now = new Date();
-      for (let i = 0; i < partners.length; i += BATCH) {
-        const slice = partners.slice(i, i + BATCH);
-        await MkCustomer.bulkWrite(
-          slice.map((p) => ({
-            updateOne: { filter: { partnerMkId: p.mkId }, update: { $set: mkFields(p, now) }, upsert: true },
-          })),
-          { ordered: false },
-        );
-      }
-      await MkCustomer.updateMany({ lastSeenInMk: { $lt: now } }, { $set: { stale: true } }).exec();
-      await MkCustomerSyncState.updateOne(
-        { _id: MK_CUSTOMER_SYNC_ID },
-        { $set: { running: false, finishedAt: new Date(), ok: true, count: partners.length, error: null } },
-      ).exec();
+      for (let i = 0; i < partners.length; i += BATCH) await upsertPartners(partners.slice(i, i + BATCH), now);
+      await getSql()`UPDATE mk_customers SET stale = true, updated_at = ${new Date()} WHERE last_seen_in_mk < ${now}`;
+      await setSyncState({ running: false, finishedAt: new Date(), ok: true, count: partners.length, error: null });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      await MkCustomerSyncState.updateOne(
-        { _id: MK_CUSTOMER_SYNC_ID },
-        { $set: { running: false, finishedAt: new Date(), ok: false, error: msg.slice(0, 500) } },
-      )
-        .exec()
-        .catch(() => undefined);
+      await setSyncState({ running: false, finishedAt: new Date(), ok: false, error: msg.slice(0, 500) }).catch(() => undefined);
     } finally {
       syncGuard.running = false;
     }
@@ -314,41 +314,41 @@ export type CustomerListQuery = {
 };
 
 export async function listMkCustomers(query: CustomerListQuery): Promise<{ items: IMkCustomer[]; total: number; page: number; pageSize: number }> {
-  await connectDB();
   await ensureCountriesResolved();
   const page = Math.max(1, query.page ?? 1);
   const pageSize = Math.min(200, Math.max(1, query.pageSize ?? 50));
-  const filter: Record<string, unknown> = {};
-  if (!query.includeStale) filter.stale = { $ne: true };
-  if (query.partnerMkIds) filter.partnerMkId = { $in: query.partnerMkIds };
-  if (query.countryIso === "none") {
-    filter.$and = [{ $or: [{ countryIso: null }, { countryIso: "" }] }, { $or: [{ countryIsoManual: null }, { countryIsoManual: "" }] }];
-  } else if (query.countryIso) {
-    const iso = query.countryIso.toUpperCase();
-    filter.$or = [{ countryIsoManual: iso }, { countryIsoManual: null, countryIso: iso }, { countryIsoManual: "", countryIso: iso }];
-  }
-  if (query.kind === "business") filter.taxId = /\S/;
-  else if (query.kind === "person") filter.taxId = { $not: /\S/ };
-  const q = query.q?.trim();
+  const sql = getSql();
+  const where = [sql`true`];
+  if (!query.includeStale) where.push(sql`NOT stale`);
+  if (query.partnerMkIds) where.push(sql`partner_mk_id = ANY(${query.partnerMkIds})`);
+  // The effective country: the manual one wins.
+  if (query.countryIso === "none") where.push(sql`coalesce(nullif(country_iso_manual, ''), nullif(country_iso, '')) IS NULL`);
+  else if (query.countryIso) where.push(sql`coalesce(nullif(country_iso_manual, ''), country_iso) = ${query.countryIso.toUpperCase()}`);
+  if (query.kind === "business") where.push(sql`tax_id ~ '\\S'`);
+  else if (query.kind === "person") where.push(sql`(tax_id IS NULL OR tax_id !~ '\\S')`);
+  const q = cleanText(query.q ?? "").trim();
   if (q) {
-    const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
-    filter.$and = [...((filter.$and as unknown[]) ?? []), { $or: [{ name: re }, { emails: re }, { "address.city": re }, { countCode: re }, { taxId: re }, { partnerMkId: q }] }];
+    const like = containsPattern(q);
+    // The collation makes "č" match "Č" whatever locale the database was created with.
+    where.push(sql`(name ILIKE ${like} COLLATE "pg_unicode_fast"
+      OR EXISTS (SELECT 1 FROM unnest(emails) e WHERE e ILIKE ${like} COLLATE "pg_unicode_fast")
+      OR address->>'city' ILIKE ${like} COLLATE "pg_unicode_fast"
+      OR count_code ILIKE ${like} COLLATE "pg_unicode_fast"
+      OR tax_id ILIKE ${like} COLLATE "pg_unicode_fast"
+      OR partner_mk_id = ${q})`);
   }
-  const [items, total] = await Promise.all([
-    MkCustomer.find(filter)
-      .sort({ name: 1, partnerMkId: 1 })
-      .skip(query.skip !== undefined ? Math.max(0, query.skip) : (page - 1) * pageSize)
-      .limit(pageSize)
-      .exec(),
-    MkCustomer.countDocuments(filter).exec(),
+  const filter = where.reduce((a, b) => sql`${a} AND ${b}`);
+  const offset = query.skip !== undefined ? Math.max(0, query.skip) : (page - 1) * pageSize;
+  const [items, [{ total }]] = await Promise.all([
+    sql`SELECT * FROM mk_customers WHERE ${filter} ORDER BY name COLLATE "C", partner_mk_id COLLATE "C" LIMIT ${pageSize} OFFSET ${offset}`.then((r) => r.map(mkCustomers.fromRow)),
+    sql<{ total: number }[]>`SELECT count(*)::int AS total FROM mk_customers WHERE ${filter}`,
   ]);
   return { items, total, page, pageSize };
 }
 
-export async function getMkCustomersByIds(ids: string[]): Promise<Map<string, IMkCustomer>> {
-  await connectDB();
+export async function getMkCustomersByIds(ids: string[], sql: Sql = getSql()): Promise<Map<string, IMkCustomer>> {
   if (ids.length === 0) return new Map();
-  const docs = await MkCustomer.find({ partnerMkId: { $in: ids } }).exec();
+  const docs = (await sql`SELECT * FROM mk_customers WHERE partner_mk_id = ANY(${ids})`).map(mkCustomers.fromRow);
   return new Map(docs.map((d) => [d.partnerMkId, d]));
 }
 
@@ -357,27 +357,19 @@ export type CountryKindCount = { customers: number; business: number; person: nu
 // Customers per effective country (manual override wins), split by kind. Cached 60 s.
 export function countMkCustomersByCountry(): Promise<Record<string, CountryKindCount>> {
   return cached("mk-customers:by-country", 60_000, async () => {
-    await connectDB();
-    await ensureCountriesResolved();
-    const rows = await MkCustomer.aggregate<{ _id: string | null; n: number; business: number }>([
-      { $match: { stale: { $ne: true } } },
-      {
-        $project: {
-          iso: { $ifNull: [{ $cond: [{ $gt: ["$countryIsoManual", ""] }, "$countryIsoManual", null] }, "$countryIso"] },
-          business: { $cond: [{ $regexMatch: { input: { $ifNull: ["$taxId", ""] }, regex: /\S/ } }, 1, 0] },
-        },
-      },
-      { $group: { _id: "$iso", n: { $sum: 1 }, business: { $sum: "$business" } } },
-    ]);
+      await ensureCountriesResolved();
+    const rows = await getSql()<{ iso: string | null; n: number; business: number }[]>`
+      SELECT coalesce(nullif(country_iso_manual, ''), country_iso) AS iso, count(*)::int AS n, count(*) FILTER (WHERE tax_id ~ '\\S')::int AS business
+      FROM mk_customers WHERE NOT stale GROUP BY 1`;
     const out: Record<string, CountryKindCount> = {};
-    for (const r of rows) out[r._id ?? "none"] = { customers: r.n, business: r.business, person: r.n - r.business };
+    for (const r of rows) out[r.iso ?? "none"] = { customers: r.n, business: r.business, person: r.n - r.business };
     return out;
   });
 }
 
 export async function countMkCustomers(): Promise<number> {
-  await connectDB();
-  return MkCustomer.countDocuments({ stale: { $ne: true } }).exec();
+  const [{ n }] = await getSql()<{ n: number }[]>`SELECT count(*)::int AS n FROM mk_customers WHERE NOT stale`;
+  return n;
 }
 
 // Admin-owned fields on a directory record.
@@ -386,12 +378,14 @@ export async function updateMkCustomerManual(
   patch: { manualGeo?: { lat: number; lng: number } | null; countryIsoManual?: string | null },
   by: string | null,
 ): Promise<IMkCustomer | null> {
-  await connectDB();
-  const $set: Record<string, unknown> = {};
+  const set: Partial<IMkCustomer> = {};
   if (patch.manualGeo !== undefined) {
-    $set.manualGeo = patch.manualGeo ? { lat: patch.manualGeo.lat, lng: patch.manualGeo.lng, setBy: by, setAt: new Date() } : null;
+    set.manualGeo = patch.manualGeo ? { lat: patch.manualGeo.lat, lng: patch.manualGeo.lng, setBy: by, setAt: new Date() } : null;
   }
-  if (patch.countryIsoManual !== undefined) $set.countryIsoManual = normalizeIso(patch.countryIsoManual);
-  if (Object.keys($set).length === 0) return MkCustomer.findOne({ partnerMkId }).exec();
-  return MkCustomer.findOneAndUpdate({ partnerMkId }, { $set }, { returnDocument: "after" }).exec();
+  if (patch.countryIsoManual !== undefined) set.countryIsoManual = normalizeIso(patch.countryIsoManual);
+  if (Object.keys(set).length === 0) return findByPartnerId(partnerMkId);
+  const sql = getSql();
+  const [row] = await sql`
+    UPDATE mk_customers SET ${sql({ ...mkCustomers.columns(sql, mkCustomers.cast(set)), updatedAt: new Date() })} WHERE partner_mk_id = ${partnerMkId} RETURNING *`;
+  return row ? mkCustomers.fromRow(row) : null;
 }

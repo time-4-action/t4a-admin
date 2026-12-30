@@ -7,11 +7,11 @@ import "server-only";
 // directory query (listMkCustomers), the customer kind / country rules
 // (toMkCustomerView), the per-customer preorder activity and the agent tables.
 
-import { connectDB } from "@/lib/mongodb";
+import { getSql } from "@/lib/db";
 import { getSyncState, listMkCustomers, toMkCustomerView } from "@/lib/mk-customers";
 import { customerPreorderActivity } from "@/lib/preorder-customers";
 import { agentsOfClients, listAgents } from "@/lib/portal-agents";
-import { PortalAgent, type IPortalAgent } from "@/models/portal-agent";
+import { portalAgents } from "@/models/portal-agent";
 import { pageOf, type Paging } from "@/lib/agent-api";
 
 export async function listAgentCustomers(query: { q?: string | null; country?: string | null }, paging: Paging) {
@@ -24,12 +24,9 @@ export async function listAgentCustomers(query: { q?: string | null; country?: s
   const views = res.items.map(toMkCustomerView);
   const ids = views.map((c) => c.partnerMkId);
 
-  await connectDB();
   const [activity, agentDocs, servedBy, sync] = await Promise.all([
     customerPreorderActivity(ids),
-    ids.length
-      ? PortalAgent.find({ partnerMkId: { $in: ids } }, { partnerMkId: 1, clients: 1 }).lean<Pick<IPortalAgent, "partnerMkId" | "clients">[]>().exec()
-      : Promise.resolve([] as Pick<IPortalAgent, "partnerMkId" | "clients">[]),
+    getSql()`SELECT * FROM portal_agents WHERE partner_mk_id = ANY(${ids})`.then((r) => r.map(portalAgents.fromRow)),
     agentsOfClients(ids),
     getSyncState(),
   ]);

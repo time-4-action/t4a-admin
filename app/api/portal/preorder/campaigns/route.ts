@@ -1,14 +1,10 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { getPortalAccess, isAgentAccess, scopedAccounts } from "@/lib/portal";
-import {
-  connectDB,
-  PreorderCampaign,
-  PreorderSubmission,
-  PreorderAccess,
-  toCampaignSummary,
-  toObjectId,
-} from "@/lib/preorder";
-import type { IPreorderCampaign } from "@/models/preorder-campaign";
+import { getSql } from "@/lib/db";
+import { toCampaignSummary } from "@/lib/preorder";
+import { accessGrants } from "@/models/preorder-access";
+import { campaigns as campaignTable } from "@/models/preorder-campaign";
+import { submissions } from "@/models/preorder-submission";
 import { submissionStage, totalsNet, type SubmissionStage, type SubmissionStatus } from "@/types/preorder";
 import { ALL_ACCOUNTS, type PortalAccount } from "@/types/portal-agent";
 
@@ -32,16 +28,16 @@ export async function GET(req: NextRequest) {
   const annotate = isAgentAccess(access);
   const accountById = new Map<string, PortalAccount>(accounts.map((a) => [a.mkId, a]));
   const ids = accounts.map((a) => a.mkId);
-  await connectDB();
 
+  const sql = getSql();
   const [subs, grants] = await Promise.all([
-    PreorderSubmission.find({ partnerMkId: { $in: ids } }).exec(),
-    PreorderAccess.find({ partnerMkId: { $in: ids } }).exec(),
+    sql`SELECT * FROM preorder_submissions WHERE partner_mk_id = ANY(${ids}) ORDER BY seq, created_at, id`.then((r) => r.map(submissions.fromRow)),
+    sql`SELECT * FROM preorder_access WHERE partner_mk_id = ANY(${ids})`.then((r) => r.map(accessGrants.fromRow)),
   ]);
-  const key = (campaignId: unknown, partnerMkId: string) => `${String(campaignId)}|${partnerMkId}`;
+  const key = (campaignId: string, partnerMkId: string) => `${campaignId}|${partnerMkId}`;
   // A (campaign, account) may hold several preorders (`allowMultiplePreorders`).
   const subsByKey = new Map<string, typeof subs>();
-  for (const s of [...subs].sort((a, b) => (a.seq ?? 1) - (b.seq ?? 1))) {
+  for (const s of subs) {
     const k = key(s.campaignId, s.partnerMkId);
     subsByKey.set(k, [...(subsByKey.get(k) ?? []), s]);
   }
@@ -49,16 +45,14 @@ export async function GET(req: NextRequest) {
   // Union of (campaign, account) pairs granted (unlocked) and already submitted to.
   const pairs = new Map<string, { campaignId: string; partnerMkId: string }>();
   for (const g of [...grants, ...subs]) {
-    pairs.set(key(g.campaignId, g.partnerMkId), { campaignId: String(g.campaignId), partnerMkId: g.partnerMkId });
+    pairs.set(key(g.campaignId, g.partnerMkId), { campaignId: g.campaignId, partnerMkId: g.partnerMkId });
   }
   if (pairs.size === 0) return NextResponse.json({ campaigns: [] });
 
-  const oids = Array.from(new Set(Array.from(pairs.values(), (p) => p.campaignId)))
-    .map(toObjectId)
-    .filter((o): o is NonNullable<typeof o> => !!o);
-  const docs = (await PreorderCampaign.find({ _id: { $in: oids } })
-    .sort({ deadline: 1, updatedAt: -1 })
-    .exec()) as IPreorderCampaign[];
+  const campaignIds = Array.from(new Set(Array.from(pairs.values(), (p) => p.campaignId)));
+  const docs = (
+    await sql`SELECT * FROM preorder_campaigns WHERE id = ANY(${campaignIds}) ORDER BY deadline ASC NULLS FIRST, updated_at DESC, id DESC`
+  ).map(campaignTable.fromRow);
 
   // Never surface a draft campaign to the portal, even if a grant exists.
   const campaigns = docs
@@ -89,7 +83,7 @@ export async function GET(req: NextRequest) {
             myTotal: s ? totalsNet({ qty: s.totals?.qty ?? 0, amount: s.totals?.amount ?? 0, discount: s.totals?.discount ?? 0 }) : 0,
             mySubmittedAt: s?.submittedAt ? new Date(s.submittedAt).toISOString() : null,
             myUpdatedAt: s?.updatedAt ? new Date(s.updatedAt).toISOString() : null,
-            mySubmissionId: s ? String(s._id) : null,
+            mySubmissionId: s ? s._id : null,
             mySeq: s?.seq ?? 1,
             myPreorderCount: subsByKey.get(key(d._id, a.mkId))?.length ?? 0,
             ...(annotate ? { account: accountById.get(a.mkId)! } : {}),

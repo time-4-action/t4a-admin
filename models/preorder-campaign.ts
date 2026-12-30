@@ -1,15 +1,17 @@
 // models/preorder-campaign.ts
 //
 // The admin-authored order sheet: tabs → groups → product rows. Template and campaign
-// in one document. Rows are embedded (one doc per campaign; hundreds of rows stays well
-// under the 16 MB limit and keeps builder + fill reads single-fetch). Wire view is
+// in one row of `preorder_campaigns`: the sheet is one json column (hundreds of rows,
+// always read whole), so builder + fill reads are single-fetch. Wire view is
 // PreorderCampaign / PreorderCampaignAdmin in types/preorder.ts.
 //
-// The inheritance configuration (markets, customer rules, price books) is embedded
-// too: there is ONE master campaign, and these small arrays decide what each partner
-// effectively sees (lib/preorder-effective.ts). Legacy documents simply read as empty
+// The inheritance configuration (markets, customer rules, price books) sits in columns
+// of its own next to the sheet: there is ONE master campaign, and these small arrays decide what each partner
+// effectively sees (lib/preorder-effective.ts). Older campaigns simply read as empty
 // arrays ⇒ "campaign default only".
-import mongoose, { Schema, Document, Model } from "mongoose";
+import { getSql, jsonParam, toId, type Sql } from "@/lib/db";
+import { boolean, date, list, number, record, text } from "@/lib/schema";
+import { defineTable } from "@/lib/table";
 import type { CampaignStatus, MarketColor, RowSource, RowTag } from "@/types/preorder";
 
 // A volume-discount tier on a tab (see PreorderTier in types/preorder.ts): reach
@@ -114,7 +116,8 @@ export interface IVatOverride {
   rate: number; // percent
 }
 
-export interface IPreorderCampaign extends Document {
+export interface IPreorderCampaign {
+  _id: string;
   title: string;
   season?: string | null;
   currency: string;
@@ -140,186 +143,155 @@ export interface IPreorderCampaign extends Document {
   updatedAt: Date;
 }
 
-// _id: false on embedded subdocs — we key rows/groups/tabs by our own string `id`.
-const RowSchema = new Schema<IPreorderRow>(
+const orNull = { default: null };
+const need = { required: true };
+
+const row = record({
+  id: text(need),
+  source: text({ ...need, oneOf: ["catalogue", "manual"] }),
+  code: text(need),
+  ean: text(orNull),
+  name: text(need),
+  variantLabel: text(orNull),
+  size: text(orNull),
+  tag: text(orNull),
+  tagColor: text(orNull),
+  rrp: number(orNull),
+  partnerPrice: number(orNull),
+  discountedPrice: number(orNull),
+  image: text(orNull),
+  order: number({ default: 0 }),
+  restricted: boolean({ default: false }),
+  // No volume (tier) discount on this row — see PreorderRow.fixedPrice.
+  fixedPrice: boolean({ default: false }),
+  taxCode: text(orNull),
+});
+
+const group = record({
+  id: text(need),
+  name: text(need),
+  order: number({ default: 0 }),
+  parentCode: text(orNull),
+  description: text(orNull),
+  images: list(text(), { optional: true }),
+  rows: list(row),
+});
+
+const tier = record({
+  id: text(need),
+  name: text({ default: "" }),
+  minAmount: number({ default: 0, min: 0 }),
+  discountPct: number({ default: 0, min: 0, max: 100 }),
+});
+
+const tab = record({
+  id: text(need),
+  name: text(need),
+  order: number({ default: 0 }),
+  discountNote: text(orNull),
+  tiers: list(tier),
+  tiersLocked: boolean({ default: false }),
+  groups: list(group),
+});
+
+// No field has a default: "not set" must survive a round trip (an empty list or a null
+// would turn inherit into override).
+const commercialConfig = record({
+  partnerPricelist: text(),
+  currency: text(),
+  deadline: date(),
+  note: text(),
+  minOrderAmount: number(),
+  hiddenIds: list(text(), { optional: true }),
+  exposedIds: list(text(), { optional: true }),
+  tiersByTab: list(record({ tabId: text(need), tiers: list(tier) }), { optional: true }),
+  vatMode: text({ oneOf: ["country", "exempt", "fixed"] }),
+  vatRate: number(),
+  vatCompanies: boolean(),
+  priceMode: text({ oneOf: ["partner", "rrp"] }),
+  rrpDiscountPct: number(),
+});
+
+const market = record({
+  id: text(need),
+  name: text(need),
+  color: text({ default: "sky", oneOf: ["sky", "violet", "amber", "rose", "emerald", "indigo", "fuchsia", "teal"] }),
+  countries: list(text()),
+  kinds: list(text({ oneOf: ["business", "person"] })),
+  config: commercialConfig,
+  updatedAt: date(orNull),
+});
+
+const customerRule = record({
+  partnerMkId: text(need),
+  partnerName: text({ default: "" }),
+  marketId: text(orNull),
+  countryIso: text(orNull),
+  config: commercialConfig,
+  note: text(orNull),
+  updatedAt: date(orNull),
+  updatedBy: text(orNull),
+});
+
+const priceBook = record({
+  pricelist: text(need),
+  currency: text(orNull),
+  fetchedAt: date(orNull),
+  entries: list(record({ code: text(need), net: number(orNull), taxCode: text(orNull) })),
+  missing: number({ default: 0 }),
+});
+
+const vatOverride = record({ iso: text(need), rate: number({ ...need, min: 0, max: 100 }) });
+
+export const campaigns = defineTable<IPreorderCampaign>(
+  "preorder_campaigns",
   {
-    id: { type: String, required: true },
-    source: { type: String, enum: ["catalogue", "manual"], required: true },
-    code: { type: String, required: true },
-    ean: { type: String, default: null },
-    name: { type: String, required: true },
-    variantLabel: { type: String, default: null },
-    size: { type: String, default: null },
-    tag: { type: String, default: null },
-    tagColor: { type: String, default: null },
-    rrp: { type: Number, default: null },
-    partnerPrice: { type: Number, default: null },
-    discountedPrice: { type: Number, default: null },
-    image: { type: String, default: null },
-    order: { type: Number, default: 0 },
-    restricted: { type: Boolean, default: false },
-    // No volume (tier) discount on this row — see PreorderRow.fixedPrice.
-    fixedPrice: { type: Boolean, default: false },
-    taxCode: { type: String, default: null },
+    title: text(need),
+    season: text(orNull),
+    currency: text({ default: "EUR" }),
+    status: text({ default: "draft", oneOf: ["draft", "open", "closed"] }),
+    deadline: date(orNull),
+    rrpPricelist: text(orNull),
+    partnerPricelist: text(orNull),
+    shareToken: text(orNull),
+    tabs: list(tab),
+    markets: list(market),
+    customerRules: list(customerRule),
+    priceBooks: list(priceBook),
+    vatOverrides: list(vatOverride),
+    allowMultiplePreorders: boolean({ default: false }),
+    createdBy: text(orNull),
   },
-  { _id: false },
+  { tabs: "jsonb", markets: "jsonb", customerRules: "jsonb", priceBooks: "jsonb", vatOverrides: "jsonb" },
 );
 
-const GroupSchema = new Schema<IPreorderGroup>(
-  {
-    id: { type: String, required: true },
-    name: { type: String, required: true },
-    order: { type: Number, default: 0 },
-    parentCode: { type: String, default: null },
-    description: { type: String, default: null },
-    images: { type: [String], default: undefined },
-    rows: { type: [RowSchema], default: [] },
-  },
-  { _id: false },
-);
+/** One campaign; null for an unknown or malformed id. */
+export async function findCampaign(id: string): Promise<IPreorderCampaign | null> {
+  const key = toId(id);
+  return key ? campaigns.findById(key) : null;
+}
 
-const TierSchema = new Schema<IPreorderTier>(
-  {
-    id: { type: String, required: true },
-    name: { type: String, default: "" },
-    minAmount: { type: Number, default: 0, min: 0 },
-    discountPct: { type: Number, default: 0, min: 0, max: 100 },
-  },
-  { _id: false },
-);
+/** Change a campaign that was read earlier: see `edit` in lib/table.ts. */
+export function editCampaign<R>(doc: IPreorderCampaign, change: (doc: IPreorderCampaign) => R): Promise<R> {
+  return campaigns.edit(doc, change);
+}
 
-const TabSchema = new Schema<IPreorderTab>(
-  {
-    id: { type: String, required: true },
-    name: { type: String, required: true },
-    order: { type: Number, default: 0 },
-    discountNote: { type: String, default: null },
-    tiers: { type: [TierSchema], default: [] },
-    tiersLocked: { type: Boolean, default: false },
-    groups: { type: [GroupSchema], default: [] },
-  },
-  { _id: false },
-);
+/** Replace the price books only. The builder autosaves the sheet at the same time. */
+export async function savePriceBooks(doc: IPreorderCampaign, books: IPriceBook[], sql: Sql = getSql()): Promise<void> {
+  const { priceBooks } = campaigns.cast({ priceBooks: books });
+  await sql`UPDATE preorder_campaigns SET price_books = ${jsonParam(sql, priceBooks)}, updated_at = ${new Date()} WHERE id = ${doc._id}`;
+  doc.priceBooks = priceBooks as IPriceBook[];
+}
 
-const TiersByTabSchema = new Schema<{ tabId: string; tiers: IPreorderTier[] }>(
-  {
-    tabId: { type: String, required: true },
-    tiers: { type: [TierSchema], default: [] },
-  },
-  { _id: false },
-);
-
-// Every field defaults to `undefined` so "not set" survives a round trip (mongoose
-// would otherwise materialise `[]` / `null` and turn inherit into override).
-const CommercialConfigSchema = new Schema<ICommercialConfig>(
-  {
-    partnerPricelist: { type: String, default: undefined },
-    currency: { type: String, default: undefined },
-    deadline: { type: Date, default: undefined },
-    note: { type: String, default: undefined },
-    minOrderAmount: { type: Number, default: undefined },
-    hiddenIds: { type: [String], default: undefined },
-    exposedIds: { type: [String], default: undefined },
-    tiersByTab: { type: [TiersByTabSchema], default: undefined },
-    vatMode: { type: String, enum: ["country", "exempt", "fixed", null], default: undefined },
-    vatRate: { type: Number, default: undefined },
-    vatCompanies: { type: Boolean, default: undefined },
-    priceMode: { type: String, enum: ["partner", "rrp", null], default: undefined },
-    rrpDiscountPct: { type: Number, default: undefined },
-  },
-  { _id: false, minimize: false },
-);
-
-const MarketSchema = new Schema<IPreorderMarket>(
-  {
-    id: { type: String, required: true },
-    name: { type: String, required: true },
-    color: {
-      type: String,
-      enum: ["sky", "violet", "amber", "rose", "emerald", "indigo", "fuchsia", "teal"],
-      default: "sky",
-    },
-    countries: { type: [String], default: [] },
-    kinds: { type: [String], enum: ["business", "person"], default: [] },
-    config: { type: CommercialConfigSchema, default: () => ({}) },
-    updatedAt: { type: Date, default: null },
-  },
-  { _id: false, minimize: false },
-);
-
-const CustomerRuleSchema = new Schema<ICustomerRule>(
-  {
-    partnerMkId: { type: String, required: true },
-    partnerName: { type: String, default: "" },
-    marketId: { type: String, default: null },
-    countryIso: { type: String, default: null },
-    config: { type: CommercialConfigSchema, default: () => ({}) },
-    note: { type: String, default: null },
-    updatedAt: { type: Date, default: null },
-    updatedBy: { type: String, default: null },
-  },
-  { _id: false, minimize: false },
-);
-
-const PriceBookSchema = new Schema<IPriceBook>(
-  {
-    pricelist: { type: String, required: true },
-    currency: { type: String, default: null },
-    fetchedAt: { type: Date, default: null },
-    entries: {
-      type: [
-        new Schema(
-          {
-            code: { type: String, required: true },
-            net: { type: Number, default: null },
-            taxCode: { type: String, default: null },
-          },
-          { _id: false },
-        ),
-      ],
-      default: [],
-    },
-    missing: { type: Number, default: 0 },
-  },
-  { _id: false },
-);
-
-const VatOverrideSchema = new Schema<IVatOverride>(
-  {
-    iso: { type: String, required: true },
-    rate: { type: Number, required: true, min: 0, max: 100 },
-  },
-  { _id: false },
-);
-
-const PreorderCampaignSchema = new Schema<IPreorderCampaign>(
-  {
-    title: { type: String, required: true },
-    season: { type: String, default: null },
-    currency: { type: String, default: "EUR" },
-    status: {
-      type: String,
-      enum: ["draft", "open", "closed"],
-      default: "draft",
-    },
-    deadline: { type: Date, default: null },
-    rrpPricelist: { type: String, default: null },
-    partnerPricelist: { type: String, default: null },
-    shareToken: { type: String, default: null, index: true },
-    tabs: { type: [TabSchema], default: [] },
-    markets: { type: [MarketSchema], default: [] },
-    customerRules: { type: [CustomerRuleSchema], default: [] },
-    priceBooks: { type: [PriceBookSchema], default: [] },
-    vatOverrides: { type: [VatOverrideSchema], default: [] },
-    allowMultiplePreorders: { type: Boolean, default: false },
-    createdBy: { type: String, default: null },
-  },
-  { timestamps: true, minimize: false },
-);
-
-// Customer views look rules up across campaigns by partner.
-PreorderCampaignSchema.index({ "customerRules.partnerMkId": 1 });
-
-export const PreorderCampaign: Model<IPreorderCampaign> =
-  mongoose.models.PreorderCampaign ??
-  mongoose.model<IPreorderCampaign>("PreorderCampaign", PreorderCampaignSchema);
+/** Remove a campaign with its preorders and grants, all or nothing. */
+export async function deleteCampaign(id: string): Promise<boolean> {
+  const key = toId(id);
+  if (!key) return false;
+  return (await getSql().begin(async (tx) => {
+    const gone = await tx`DELETE FROM preorder_campaigns WHERE id = ${key}`;
+    if (!gone.count) return false;
+    await tx`DELETE FROM preorder_submissions WHERE campaign_id = ${key}`;
+    await tx`DELETE FROM preorder_access WHERE campaign_id = ${key}`;
+    return true;
+  })) as boolean;
+}

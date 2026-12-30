@@ -1,14 +1,11 @@
 import { NextResponse } from "next/server";
 import { resolvePortalAccount } from "@/lib/portal";
 import {
-  connectDB,
-  PreorderCampaign,
-  PreorderSubmission,
-  PreorderAccess,
+  findCampaign,
+  hasAccessGrant,
   loadEffectiveCampaignForPartner,
   toPortalCampaignView,
   toPortalSubmissionView,
-  toObjectId,
   snapshotView,
   partnerSubmissions,
   defaultSubmission,
@@ -49,16 +46,14 @@ export async function GET(req: Request, { params }: RouteParams) {
   const resolved = await resolvePortalAccount(qs.get("account"));
   if (!resolved) return NextResponse.json({ error: "no-account" }, { status: 404 });
   const { partner } = resolved;
-  if (!toObjectId(id)) return NextResponse.json({ error: "not found" }, { status: 404 });
 
-  await connectDB();
-  const campaignDoc = await PreorderCampaign.findById(id).exec();
+  const campaignDoc = await findCampaign(id);
   if (!campaignDoc) return NextResponse.json({ error: "not found" }, { status: 404 });
 
   const subs = await partnerSubmissions(campaignDoc._id, partner.mkId);
   const wanted = qs.get("submission");
   const startNew = qs.get("new") === "1" && campaignDoc.status === "open" && !!campaignDoc.allowMultiplePreorders;
-  let subDoc = wanted ? subs.find((s) => String(s._id) === wanted) ?? null : defaultSubmission(subs);
+  let subDoc = wanted ? subs.find((s) => s._id === wanted) ?? null : defaultSubmission(subs);
   if (wanted && !subDoc) return NextResponse.json({ error: "not found" }, { status: 404 });
   // A new preorder: their open draft if there is one, else an empty sheet (the first
   // save creates it).
@@ -69,7 +64,7 @@ export async function GET(req: Request, { params }: RouteParams) {
   // country or customer rule ever changes that.
   const hasAccess =
     subs.length > 0 ||
-    !!(await PreorderAccess.exists({ campaignId: campaignDoc._id, partnerMkId: partner.mkId }));
+    (await hasAccessGrant(campaignDoc._id, partner.mkId));
   if (!hasAccess) {
     return NextResponse.json({ error: "not found" }, { status: 404 });
   }
@@ -89,7 +84,7 @@ export async function GET(req: Request, { params }: RouteParams) {
     ? toPortalSubmissionView(subDoc)
     : {
         id: "",
-        campaignId: String(campaignDoc._id),
+        campaignId: campaignDoc._id,
         partnerMkId: partner.mkId,
         partnerName: partner.name,
         partnerEmail: partner.emails?.[0],
@@ -105,7 +100,7 @@ export async function GET(req: Request, { params }: RouteParams) {
       };
 
   const preorders: PortalPreorderRef[] = subs.map((s) => ({
-    id: String(s._id),
+    id: s._id,
     seq: s.seq ?? 1,
     status: s.status,
     stage: submissionStage({
@@ -126,7 +121,7 @@ export async function GET(req: Request, { params }: RouteParams) {
     const snap = snapshotView(subDoc.snapshot);
     if (snap) {
       frozen = campaignFromSnapshot(
-        { id: String(campaignDoc._id), title: campaignDoc.title, season: campaignDoc.season, status: campaignDoc.status },
+        { id: campaignDoc._id, title: campaignDoc.title, season: campaignDoc.season, status: campaignDoc.status },
         snap,
       );
     }

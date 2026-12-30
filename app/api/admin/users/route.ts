@@ -1,6 +1,4 @@
-import { connectDB } from "@/lib/mongodb";
-import { UserUsage } from "@/models/user-usage";
-import { UserLimit } from "@/models/user-limit";
+import { chatOrNull, listLimits, listUsage } from "@/lib/chat-db";
 import { getMgmtClient } from "@/lib/mgmt";
 import { listAllUsers, getRolesByUserId } from "@/lib/auth0-mgmt";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
@@ -25,21 +23,19 @@ export async function GET() {
       );
     }
 
-    await connectDB();
-
     // Roles are resolved via a single inverted walk over the (few) roles rather
     // than one call per user, so the result is complete and doesn't rate-limit.
-    const [auth0Users, usageDocs, limitDocs, { rolesByUser }] = await Promise.all([
+    const [auth0Users, chat, { rolesByUser }] = await Promise.all([
       listAllUsers(),
-      UserUsage.aggregate([
-        { $group: { _id: "$userId", totalCostUsd: { $sum: "$totalCostUsd" } } },
-      ]),
-      UserLimit.find({}),
+      // Without the chat app's data the list still works: no spend, no limits.
+      chatOrNull(Promise.all([listUsage(), listLimits()])),
       getRolesByUserId(),
     ]);
 
-    const usageMap = Object.fromEntries(usageDocs.map((u) => [u._id, u.totalCostUsd]));
-    const limitMap = Object.fromEntries(limitDocs.map((l) => [l.userId, l]));
+    const [usage, limits] = chat ?? [[], []];
+    const usageMap: Record<string, number> = {};
+    for (const u of usage) usageMap[u.userId] = (usageMap[u.userId] ?? 0) + u.totalCostUsd;
+    const limitMap = Object.fromEntries(limits.map((l) => [l.userId, l]));
 
     // Dev users are hidden from the list; derived from the same role map.
     const users = auth0Users
@@ -54,7 +50,7 @@ export async function GET() {
         roles:        rolesByUser.get(u.user_id) ?? [],
       }));
 
-    return NextResponse.json(users);
+    return NextResponse.json(users, chat ? undefined : { headers: { "x-chat-data": "unavailable" } });
   } catch (err) {
     console.error("GET /api/admin/users error:", err);
     return NextResponse.json({ error: String(err) }, { status: 500 });

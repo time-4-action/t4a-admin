@@ -7,7 +7,8 @@ import "server-only";
 //   registerSalesOrder   submit / retry → exactly one MK sales order per submission
 //   readSubmissionOrder  the live MK order compared to the request (allocation)
 //   publishResult        make that order visible to the customer (or hide it again)
-//   detachSalesOrder     unlink a superseded order before an admin unlock
+//   detachSalesOrder     admin unlock: unlink the superseded order
+//   unlockUnregistered   admin unlock of a preorder whose registration did not succeed
 //
 // Idempotency rests on THREE things: the submission's atomic state transitions (only
 // one caller ever holds `mkOrder.state = pending` for a given attempt window), a
@@ -17,7 +18,6 @@ import "server-only";
 // lookup that is inconclusive (MK unreachable) fails the attempt rather than creating
 // blind. All Metakocka calls go through a small port so tests can inject a fake.
 
-import { Types } from "mongoose";
 import { cached, invalidateCached } from "@/lib/auth0-cache";
 import {
   createSalesOrder,
@@ -28,9 +28,10 @@ import {
   type SalesOrderInput,
   type SalesOrderLookup,
 } from "@/lib/metakocka";
-import { PreorderCampaign, PreorderSubmission, REGISTRATION_STALE_MS, snapshotView, toObjectId } from "@/lib/preorder";
+import { connectionLost, errorText, getSql, jsonParam, retryLost } from "@/lib/db";
+import { findCampaign, findSubmission, REGISTRATION_STALE_MS, snapshotView, toId } from "@/lib/preorder";
 import { allocationFromDocument, orderHash } from "@/lib/preorder-snapshot";
-import type { IPreorderSubmission } from "@/models/preorder-submission";
+import { submissions, updateSubmission, type IPreorderSubmission } from "@/models/preorder-submission";
 import type { DocDetail, MkPartner, MkSalesOrderResult } from "@/types/documents";
 import {
   buyerOrderKey,
@@ -99,71 +100,64 @@ export type RegisterResult = {
   adopted?: boolean;
 };
 
-type SubmissionId = Types.ObjectId | string;
-
 // A hand-pushed (pre-feature) order: reference without sync state.
 function isLegacyDoc(doc: Pick<IPreorderSubmission, "mkOrder" | "mkSalesOrder">): boolean {
   return !!doc.mkSalesOrder?.mkId && !doc.mkOrder?.state;
 }
 
-function oid(id: SubmissionId): Types.ObjectId | null {
-  return typeof id === "string" ? toObjectId(id) : id;
-}
-
 // Try to take the registration lock: allowed from `failed`, or from a `pending` that
 // is older than the stale window (an abandoned attempt). Returns the fresh doc when
-// acquired, null when someone else holds it.
-async function acquireLock(id: Types.ObjectId, now: Date): Promise<IPreorderSubmission | null> {
-  const taken = await PreorderSubmission.findOneAndUpdate(
-    {
-      _id: id,
-      status: "submitted",
-      $or: [
-        { "mkOrder.state": "failed" },
-        { "mkOrder.state": "pending", "mkOrder.lockedAt": { $lt: new Date(now.getTime() - REGISTRATION_STALE_MS) } },
-      ],
-    },
-    {
-      $set: { "mkOrder.state": "pending", "mkOrder.lockedAt": now, "mkOrder.lastAttemptAt": now },
-      $inc: { "mkOrder.attempts": 1 },
-    },
-    { returnDocument: "after" },
-  ).exec();
-  if (taken) return taken;
-  // A submitted doc that never got a sync state (e.g. an interrupted transition).
-  return PreorderSubmission.findOneAndUpdate(
-    { _id: id, status: "submitted", mkOrder: null, mkSalesOrder: null },
-    { $set: { mkOrder: { state: "pending", buyerOrder: null, attempts: 1, lastError: null, lockedAt: now, lastAttemptAt: now, lastSeen: null } } },
-    { returnDocument: "after" },
-  ).exec();
+// acquired, null when someone else holds it. (A preorder can be confirmed by hand while
+// its registration failed; unlocking that one takes the lock too.)
+async function acquireLock(id: string, now: Date): Promise<IPreorderSubmission | null> {
+  const sql = getSql();
+  const [taken] = await sql`
+    UPDATE preorder_submissions
+    SET mk_order = mk_order || ${jsonParam(sql, { state: "pending", lockedAt: now, lastAttemptAt: now })}
+                 || jsonb_build_object('attempts', coalesce((mk_order->>'attempts')::int, 0) + 1),
+        updated_at = ${new Date()}
+    WHERE id = ${id} AND status <> 'draft'
+      AND (mk_order->>'state' = 'failed'
+        OR (mk_order->>'state' = 'pending' AND (mk_order->>'lockedAt')::timestamptz < ${new Date(now.getTime() - REGISTRATION_STALE_MS)}))
+    RETURNING *`;
+  if (taken) return submissions.fromRow(taken);
+  // A submitted preorder that never got a sync state (e.g. an interrupted transition).
+  const [first] = await sql`
+    UPDATE preorder_submissions
+    SET mk_order = ${jsonParam(sql, { state: "pending", buyerOrder: null, attempts: 1, lastError: null, lockedAt: now, lastAttemptAt: now, lastSeen: null })},
+        updated_at = ${new Date()}
+    WHERE id = ${id} AND status = 'submitted' AND mk_order IS NULL AND mk_sales_order IS NULL
+    RETURNING *`;
+  return first ? submissions.fromRow(first) : null;
 }
 
-async function markCreated(id: Types.ObjectId, order: { mkId: string; countCode: string; totalPrice?: string | null }, actor: SubmitActor, buyerOrder: string) {
-  await PreorderSubmission.updateOne(
-    { _id: id },
-    {
-      $set: {
-        mkSalesOrder: {
-          mkId: order.mkId,
-          countCode: order.countCode,
-          totalPrice: order.totalPrice ?? null,
-          createdAt: new Date(),
-          createdBy: actorLabel(actor),
-        },
-        "mkOrder.state": "created",
-        "mkOrder.buyerOrder": buyerOrder,
-        "mkOrder.lastError": null,
-        "mkOrder.lockedAt": null,
-      },
-    },
-  ).exec();
+// Record how a registration attempt ended. Only the named fields of the sync state
+// change. A preorder whose sync state was taken away meanwhile (unlocked as abandoned)
+// is refused: writing the order reference alone would make it read as a hand-pushed
+// order, which customers can see. Written again when the connection is lost: Metakocka
+// may have the order by now, and writing the same result twice changes nothing.
+async function finishAttempt(id: string, mkOrder: Record<string, unknown>, mkSalesOrder?: Record<string, unknown>) {
+  const sql = getSql();
+  const [row] = await retryLost(() => sql<{ done: boolean }[]>`
+    UPDATE preorder_submissions
+    SET mk_order = mk_order || ${jsonParam(sql, { ...mkOrder, lockedAt: null })},
+        mk_sales_order = CASE WHEN mk_order IS NULL THEN mk_sales_order ELSE coalesce(${jsonParam(sql, mkSalesOrder)}, mk_sales_order) END,
+        updated_at = ${new Date()}
+    WHERE id = ${id}
+    RETURNING mk_order IS NOT NULL AS done`);
+  if (row && !row.done) throw new Error(`preorder ${id} was unlocked while its Metakocka order was being registered`);
 }
 
-async function markFailed(id: Types.ObjectId, error: string, buyerOrder: string) {
-  await PreorderSubmission.updateOne(
-    { _id: id },
-    { $set: { "mkOrder.state": "failed", "mkOrder.lastError": error.slice(0, 500), "mkOrder.lockedAt": null, "mkOrder.buyerOrder": buyerOrder } },
-  ).exec();
+function markCreated(id: string, order: { mkId: string; countCode: string; totalPrice?: string | null }, actor: SubmitActor, buyerOrder: string) {
+  return finishAttempt(
+    id,
+    { state: "created", buyerOrder, lastError: null },
+    { mkId: order.mkId, countCode: order.countCode, totalPrice: order.totalPrice ?? null, createdAt: new Date(), createdBy: actorLabel(actor) },
+  );
+}
+
+function markFailed(id: string, error: string, buyerOrder: string) {
+  return finishAttempt(id, { state: "failed", lastError: error.slice(0, 500), buyerOrder });
 }
 
 // Build the put_document payload from the FROZEN snapshot: the order contains exactly
@@ -183,14 +177,14 @@ async function buildOrderInput(
 ): Promise<{ ok: true; input: SalesOrderInput } | { ok: false; error: string }> {
   const snap = snapshotView(doc.snapshot);
   if (!snap || snap.lines.length === 0) return { ok: false, error: "Submission carries no priced lines (missing snapshot)." };
-  const campaignDoc = await PreorderCampaign.findById(doc.campaignId).exec();
+  const campaignDoc = await findCampaign(doc.campaignId);
   if (!campaignDoc) return { ok: false, error: "Campaign not found." };
 
   const pricing = snap.pricing;
   if (!pricing) {
     return { ok: false, error: "This preorder carries no pricing snapshot (submitted before VAT support). Register it again — it is re-priced from the campaign as it is now first." };
   }
-  const frozen = campaignFromSnapshot({ id: String(campaignDoc._id), title: campaignDoc.title, season: campaignDoc.season, status: campaignDoc.status }, snap);
+  const frozen = campaignFromSnapshot({ id: campaignDoc._id, title: campaignDoc.title, season: campaignDoc.season, status: campaignDoc.status }, snap);
   const tabTotals = computeTabTotals(frozen, snapshotQuantities(snap));
 
   const factor = Math.round(pricing.vatRate * 100) / 10000;
@@ -261,19 +255,29 @@ async function buildOrderInput(
   };
 }
 
+type RegisterOptions = { port?: MkOrderPort; lockHeld?: boolean; partner?: MkPartner | null; now?: Date };
+
 // Register the submission's MK sales order — from submit (lock already held by the
-// transition), or as a retry (takes the lock itself). Never creates twice.
-export async function registerSalesOrder(
-  submissionId: SubmissionId,
-  actor: SubmitActor,
-  opts: { port?: MkOrderPort; lockHeld?: boolean; partner?: MkPartner | null; now?: Date } = {},
-): Promise<RegisterResult> {
+// transition), or as a retry (takes the lock itself). Never creates twice. When the
+// database stays away the record says "pending", also if Metakocka already has the
+// order: once the attempt is stale it can be retried, and the lookup finds that order.
+export async function registerSalesOrder(submissionId: string, actor: SubmitActor, opts: RegisterOptions = {}): Promise<RegisterResult> {
+  try {
+    return await register(submissionId, actor, opts);
+  } catch (err) {
+    if (!connectionLost(err)) throw err;
+    console.error(`[preorder] registration of ${submissionId} not recorded:`, errorText(err));
+    return { state: "pending", error: "The result of the registration could not be saved yet. Try again in a few minutes." };
+  }
+}
+
+async function register(submissionId: string, actor: SubmitActor, opts: RegisterOptions): Promise<RegisterResult> {
   const port = opts.port ?? realMkPort;
   const now = opts.now ?? new Date();
-  const id = oid(submissionId);
+  const id = toId(submissionId);
   if (!id) return { state: "failed", error: "invalid submission id" };
 
-  let doc: IPreorderSubmission | null = await PreorderSubmission.findById(id).exec();
+  let doc: IPreorderSubmission | null = await retryLost(() => findSubmission(id));
   if (!doc) return { state: "failed", error: "submission not found" };
   if (doc.status !== "submitted") return { state: "failed", error: "submission is not submitted" };
   if (doc.mkOrder?.state === "created" && doc.mkSalesOrder?.mkId) {
@@ -304,7 +308,7 @@ export async function registerSalesOrder(
   }
 
   // 2. Not found → create.
-  const built = await buildOrderInput(current, port, opts.partner);
+  const built = await retryLost(() => buildOrderInput(current, port, opts.partner)); // only reads
   if (!built.ok) {
     await markFailed(id, built.error, key);
     return { state: "failed", error: built.error };
@@ -358,22 +362,16 @@ export async function readSubmissionOrder(
   // Remember a cheap summary so list pages can show allocation without MK calls.
   const seenAt = doc.mkOrder?.lastSeen?.at ? new Date(doc.mkOrder.lastSeen.at).getTime() : 0;
   if (doc.mkOrder && Date.now() - seenAt > LAST_SEEN_THROTTLE_MS) {
-    void PreorderSubmission.updateOne(
-      { _id: doc._id },
-      {
-        $set: {
-          "mkOrder.lastSeen": {
-            at: new Date(),
-            sumAll: order.sumAll ?? null,
-            statusDesc: order.statusDesc ?? null,
-            lineQty: allocation.allocatedQty,
-            hash: orderHash(order),
-          },
-        },
-      },
-    )
-      .exec()
-      .catch(() => undefined);
+    const lastSeen = {
+      at: new Date(),
+      sumAll: order.sumAll ?? null,
+      statusDesc: order.statusDesc ?? null,
+      lineQty: allocation.allocatedQty,
+      hash: orderHash(order),
+    };
+    const sql = getSql();
+    void sql`UPDATE preorder_submissions SET mk_order = mk_order || ${jsonParam(sql, { lastSeen })}, updated_at = ${new Date()}
+             WHERE id = ${doc._id} AND mk_order IS NOT NULL`.catch(() => undefined);
   }
   return { state: "ok", allocation };
 }
@@ -398,25 +396,59 @@ export async function publishResult(
     if (read.state === "none") return { ok: false, status: 409, error: "There is no registered Metakocka order to show yet." };
     const order = await (opts.port ?? realMkPort).get(doc.mkSalesOrder!.mkId);
     const hash = order && order !== "error" ? orderHash(order) : null;
-    await PreorderSubmission.updateOne(
-      { _id: doc._id },
-      { $set: { resultPublishedToCustomer: true, resultPublishedAt: new Date(), resultPublishedBy: actorLabel(actor), publishedHash: hash } },
-    ).exec();
+    await updateSubmission(doc._id, { resultPublishedToCustomer: true, resultPublishedAt: new Date(), resultPublishedBy: actorLabel(actor), publishedHash: hash });
   } else {
-    await PreorderSubmission.updateOne({ _id: doc._id }, { $set: { resultPublishedToCustomer: false } }).exec();
+    await updateSubmission(doc._id, { resultPublishedToCustomer: false });
   }
   return { ok: true };
 }
 
-// ── detaching (admin unlock) ──────────────────────────────────────────────────
+// ── admin unlock ──────────────────────────────────────────────────────────────
 
+const STILL_REGISTERING = "The Metakocka order is still being registered — try again in a moment.";
+
+export type UnlockUnregisteredResult = { ok: true } | { ok: false; status: number; error: "registering" | "order-attached" | "lookup-failed"; message: string; countCode?: string };
+
+// Unlock a preorder whose registration `failed`, or was abandoned while `pending`.
+// Metakocka can have its order all the same (only the answer was lost), and the customer's
+// next submit would then create a second one. So the order is looked up first, as a retry
+// does, and with the lock a retry takes: found, it is linked and the preorder stays locked,
+// for the admin to unlock it knowing about the order. No answer: refused.
+export async function unlockUnregistered(doc: IPreorderSubmission, actor: SubmitActor, opts: { port?: MkOrderPort } = {}): Promise<UnlockUnregisteredResult> {
+  const now = new Date();
+  const locked = await acquireLock(doc._id, now);
+  if (!locked) return { ok: false, status: 409, error: "registering", message: STILL_REGISTERING };
+
+  const key = buyerOrderKey(String(locked._id), locked.submitRevision || 1);
+  const found = await (opts.port ?? realMkPort).getByBuyerOrder(key);
+  if (found.status === "error") {
+    await markFailed(doc._id, `lookup inconclusive: ${found.error}`, key);
+    return { ok: false, status: 502, error: "lookup-failed", message: "Metakocka did not answer, so it is not certain that it has no order for this preorder. Try again when it is reachable." };
+  }
+  if (found.status === "ok") {
+    const { mkId, countCode, sumAll } = found.order;
+    await markCreated(doc._id, { mkId, countCode, totalPrice: sumAll ?? null }, actor, key);
+    return { ok: false, status: 409, error: "order-attached", countCode, message: `Metakocka already has the order ${countCode} for this preorder. It is linked now. Unlock again to detach it.` };
+  }
+  const sql = getSql();
+  const [unlocked] = await sql`
+    UPDATE preorder_submissions
+    SET status = 'draft', mk_order = NULL, unlock_request_note = NULL, unlock_requested_at = NULL,
+        result_published_to_customer = false, published_hash = NULL, updated_at = ${new Date()}
+    WHERE id = ${doc._id} AND mk_order->>'lockedAt' = ${now.toISOString()}
+    RETURNING id`;
+  return unlocked ? { ok: true } : { ok: false, status: 409, error: "registering", message: STILL_REGISTERING };
+}
+
+// Move the linked order to the preorder's history and unlock it, in one step: in between,
+// a retry would register it again.
 export async function detachSalesOrder(
   doc: IPreorderSubmission,
   opts: { deleteInMk: boolean; actor: SubmitActor; reason?: string | null; port?: MkOrderPort },
 ): Promise<{ ok: true; deletedInMk: boolean } | { ok: false; status: number; error: string }> {
   if (doc.mkOrder?.state === "pending") {
     const stale = doc.mkOrder.lockedAt && Date.now() - new Date(doc.mkOrder.lockedAt).getTime() > REGISTRATION_STALE_MS;
-    if (!stale) return { ok: false, status: 409, error: "The Metakocka order is still being registered — try again in a moment." };
+    if (!stale) return { ok: false, status: 409, error: STILL_REGISTERING };
   }
   const ref = doc.mkSalesOrder?.mkId ? doc.mkSalesOrder : null;
   let deletedInMk = false;
@@ -426,26 +458,24 @@ export async function detachSalesOrder(
     deletedInMk = true;
     invalidateOrderCache(ref.mkId);
   }
-  await PreorderSubmission.updateOne(
-    { _id: doc._id },
-    {
-      ...(ref
-        ? {
-            $push: {
-              mkSalesOrderHistory: {
-                mkId: ref.mkId,
-                countCode: ref.countCode,
-                buyerOrder: doc.mkOrder?.buyerOrder ?? null,
-                detachedAt: new Date(),
-                detachedBy: actorLabel(opts.actor),
-                deletedInMk,
-                reason: opts.reason ?? null,
-              },
-            },
-          }
-        : {}),
-      $set: { mkSalesOrder: null, mkOrder: null, resultPublishedToCustomer: false, publishedHash: null },
-    },
-  ).exec();
+  const history = ref
+    ? [
+        {
+          mkId: ref.mkId,
+          countCode: ref.countCode,
+          buyerOrder: doc.mkOrder?.buyerOrder ?? null,
+          detachedAt: new Date(),
+          detachedBy: actorLabel(opts.actor),
+          deletedInMk,
+          reason: opts.reason ?? null,
+        },
+      ]
+    : [];
+  const sql = getSql();
+  await sql`
+    UPDATE preorder_submissions
+    SET mk_sales_order_history = mk_sales_order_history || ${jsonParam(sql, history)},
+        status = 'draft', mk_sales_order = NULL, mk_order = NULL, result_published_to_customer = false, published_hash = NULL, updated_at = ${new Date()}
+    WHERE id = ${doc._id}`;
   return { ok: true, deletedInMk };
 }

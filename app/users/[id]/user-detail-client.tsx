@@ -1,4 +1,5 @@
 "use client";
+import { ChatUnavailableNotice } from "@/components/chat-unavailable";
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { useCurrency } from "@/lib/currency-context";
@@ -233,16 +234,21 @@ function fmtDate(s: string | null) {
 export function UserConversations({ userId }: { userId: string }) {
   const { fmt } = useCurrency();
   const [conversations, setConversations] = useState<ConversationItem[]>([]);
+  const [unavailable, setUnavailable] = useState(false);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     fetch(`/api/admin/users/${encodeURIComponent(userId)}/conversations`)
-      .then((r) => r.json())
+      .then((r) => {
+        setUnavailable(r.status === 503);
+        return r.json();
+      })
       .then((data) => { if (Array.isArray(data)) setConversations(data); })
       .finally(() => setLoading(false));
   }, [userId]);
 
   if (loading) return <UserConversationsSkeleton />;
+  if (unavailable) return <ChatUnavailableNotice />;
 
   if (conversations.length === 0) {
     return (
@@ -501,15 +507,18 @@ export function UserDetailSidebar({
   const [period, setPeriod] = useState(user.limit?.period ?? "monthly");
   const [limitSaving, setLimitSaving] = useState(false);
   const [limitSaved, setLimitSaved] = useState(false);
+  const [limitFailed, setLimitFailed] = useState(false);
 
   async function saveLimit() {
     setLimitSaving(true);
-    await fetch(`/api/admin/users/${encodeURIComponent(user.id)}/limit`, {
+    const res = await fetch(`/api/admin/users/${encodeURIComponent(user.id)}/limit`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ limitUsd: toUsd(parseFloat(limitValue)), period }),
     });
     setLimitSaving(false);
+    setLimitFailed(!res.ok);
+    if (!res.ok) return;
     setLimitSaved(true);
     setTimeout(() => setLimitSaved(false), 2500);
     router.refresh();
@@ -671,6 +680,7 @@ export function UserDetailSidebar({
             </Select>
           </div>
           <div className="flex justify-end pt-0.5">
+            {limitFailed && <p role="alert" className="text-[11px] text-destructive">The limit was not saved. Try again in a few minutes.</p>}
             <SaveButton onClick={saveLimit} saving={limitSaving} saved={limitSaved} disabled={!limitValue} />
           </div>
         </div>

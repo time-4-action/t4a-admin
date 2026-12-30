@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { connectDB, PreorderCampaign, toObjectId, loadEffectiveCampaignForPartner } from "@/lib/preorder";
+import { findCampaign, loadEffectiveCampaignForPartner } from "@/lib/preorder";
 import { getPartnerById } from "@/lib/metakocka";
 import { getMkCustomer, effectiveCountryIso, upsertMkCustomer, customerKind } from "@/lib/mk-customers";
 
@@ -14,10 +14,8 @@ type RouteParams = { params: Promise<{ id: string }> };
 export async function GET(req: NextRequest, { params }: RouteParams) {
   const { id } = await params;
   const partnerMkId = req.nextUrl.searchParams.get("partnerMkId")?.trim() ?? "";
-  if (!toObjectId(id)) return NextResponse.json({ error: "not found" }, { status: 404 });
   if (!partnerMkId) return NextResponse.json({ error: "partnerMkId required" }, { status: 400 });
-  await connectDB();
-  const doc = await PreorderCampaign.findById(id).exec();
+  const doc = await findCampaign(id);
   if (!doc) return NextResponse.json({ error: "not found" }, { status: 404 });
 
   let directory = await getMkCustomer(partnerMkId);

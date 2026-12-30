@@ -1,11 +1,6 @@
 import { NextResponse } from "next/server";
-import mongoose from "mongoose";
-import { connectDB } from "@/lib/mongodb";
-import {
-  BuilderPreset,
-  MAX_PRESET_VERSIONS,
-  type IBuilderPreset,
-} from "@/models/builder-preset";
+import { getSql, toId } from "@/lib/db";
+import { builderPresets, findPreset, MAX_PRESET_VERSIONS } from "@/models/builder-preset";
 import { sessionActor, detailView, snapshotCurrent } from "../helpers";
 
 export const runtime = "nodejs";
@@ -19,11 +14,8 @@ export async function GET(_request: Request, { params }: RouteParams) {
   if (!actor) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { id } = await params;
-  if (!mongoose.isValidObjectId(id))
-    return NextResponse.json({ error: "Not found" }, { status: 404 });
 
-  await connectDB();
-  const doc = (await BuilderPreset.findById(id).exec()) as IBuilderPreset | null;
+  const doc = await findPreset(id);
   if (!doc) return NextResponse.json({ error: "Not found" }, { status: 404 });
   return NextResponse.json({ preset: detailView(doc) });
 }
@@ -36,8 +28,6 @@ export async function PATCH(request: Request, { params }: RouteParams) {
   if (!actor) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { id } = await params;
-  if (!mongoose.isValidObjectId(id))
-    return NextResponse.json({ error: "Not found" }, { status: 404 });
 
   const body = (await request.json().catch(() => ({}))) as {
     name?: string;
@@ -54,19 +44,18 @@ export async function PATCH(request: Request, { params }: RouteParams) {
   if (body.config != null && !versionLabel)
     return NextResponse.json({ error: "Version name is required" }, { status: 400 });
 
-  await connectDB();
-  const doc = (await BuilderPreset.findById(id).exec()) as IBuilderPreset | null;
+  const doc = await findPreset(id);
   if (!doc) return NextResponse.json({ error: "Not found" }, { status: 404 });
 
-  if (body.config != null) {
-    snapshotCurrent(doc, MAX_PRESET_VERSIONS);
-    doc.config = body.config;
-    doc.versionLabel = versionLabel;
-    doc.markModified("config");
-  }
-  if (hasName) doc.name = name;
-  doc.updatedBy = actor;
-  await doc.save();
+  await builderPresets.edit(doc, (d) => {
+    if (body.config != null) {
+      snapshotCurrent(d, MAX_PRESET_VERSIONS);
+      d.config = body.config;
+      d.versionLabel = versionLabel;
+    }
+    if (hasName) d.name = name;
+    d.updatedBy = actor;
+  });
   return NextResponse.json({ preset: detailView(doc) });
 }
 
@@ -77,11 +66,8 @@ export async function DELETE(_request: Request, { params }: RouteParams) {
   if (!actor) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   const { id } = await params;
-  if (!mongoose.isValidObjectId(id))
-    return NextResponse.json({ error: "Not found" }, { status: 404 });
 
-  await connectDB();
-  const res = await BuilderPreset.deleteOne({ _id: id }).exec();
-  if (!res.deletedCount) return NextResponse.json({ error: "Not found" }, { status: 404 });
+  const res = await getSql()`DELETE FROM builder_presets WHERE id = ${toId(id)}`;
+  if (!res.count) return NextResponse.json({ error: "Not found" }, { status: 404 });
   return NextResponse.json({ ok: true });
 }

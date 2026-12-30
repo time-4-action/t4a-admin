@@ -2,7 +2,6 @@
 // the middleware, and by the agent bridge. Auth0 is an in-memory stand-in; nothing leaves
 // the process.
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import mongoose from "mongoose";
 import { NextRequest } from "next/server";
 
 type Role = { id: string; name: string; description?: string };
@@ -25,12 +24,15 @@ vi.mock("@auth0/nextjs-auth0/server", async () => {
   };
 });
 vi.mock("next/headers", () => ({ cookies: async () => ({ get: () => undefined }) }));
-vi.mock("@/lib/mongodb", () => ({ connectDB: async () => {} }));
-vi.mock("@/models/user-usage", () => ({ UserUsage: { aggregate: async () => [{ _id: "auth0|plain", totalCostUsd: 7 }], deleteMany: async () => h.calls.push("purge") } }));
-vi.mock("@/models/user-limit", () => ({
-  UserLimit: { find: async () => [{ userId: "auth0|plain", limitUsd: 5 }], findOneAndUpdate: async () => h.calls.push("limit"), deleteOne: async () => {} },
-}));
-vi.mock("@/models/conversation", () => ({ Conversation: { deleteMany: async () => {} } }));
+// The real chat tables; a write to them counts as a change like one in Auth0.
+vi.mock("@/lib/chat-db", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@/lib/chat-db")>();
+  return {
+    ...real,
+    saveLimit: async (...a: Parameters<typeof real.saveLimit>) => { h.calls.push("limit"); return real.saveLimit(...a); },
+    purgeChatUser: async (id: string) => { h.calls.push("purge"); return real.purgeChatUser(id); },
+  };
+});
 vi.mock("@/lib/mgmt", () => {
   const page = <T,>(data: T[]) => ({ data, async *[Symbol.asyncIterator]() { yield* data; } });
   const up = () => { if (h.down) throw Object.assign(new Error("Auth0 is down"), { statusCode: 503 }); };
@@ -71,6 +73,8 @@ import { ROLE_CLAIM } from "@/lib/access";
 import { matchRoute } from "@/lib/agent-bridge";
 import type { BridgeMethod } from "@/lib/agent-bridge-types";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
+import { clearDb, startDb, stopDb } from "./helpers/db";
+import { seedConversation, seedLimit, seedUsage } from "./helpers/seed";
 import * as bridge from "@/app/api/agent/admin/route";
 
 const role = (name: string) => `rol_${name.toLowerCase().replace(/\W+/g, "_")}`;
@@ -82,9 +86,8 @@ function person(id: string, ...roles: string[]) {
   h.held.set(`auth0|${id}`, new Set(roles.map(role)));
 }
 
-beforeAll(() => {
-  const conversations = { find: () => ({ toArray: async () => [{ _id: "c1", title: "Private", messages: [{ role: "user", content: "hello" }] }] }) };
-  Object.defineProperty(mongoose.connection, "db", { configurable: true, value: { collection: () => conversations } });
+beforeAll(async () => {
+  await startDb();
   Object.assign(process.env, {
     AUTH0_SECRET: "test", AUTH0_ISSUER_BASE_URL: "https://auth.invalid", AUTH0_CLIENT_ID: "x", AUTH0_MGMT_CLIENT_ID: "x", AUTH0_MGMT_CLIENT_SECRET: "x",
     AGENT_WRITE_TOKEN: "w".repeat(64), AGENT_READ_TOKEN: "r".repeat(64),
@@ -100,11 +103,16 @@ beforeAll(() => {
     throw new Error(`unexpected request to ${url}`);
   });
 });
-afterAll(() => {
+afterAll(async () => {
+  await stopDb();
   vi.unstubAllGlobals();
   for (const k of ["AGENT_WRITE_TOKEN", "AGENT_READ_TOKEN"]) delete process.env[k];
 });
-beforeEach(() => {
+beforeEach(async () => {
+  await clearDb();
+  await seedUsage([{ userId: "auth0|plain", modelId: "m", totalCostUsd: 7 }]);
+  await seedLimit({ userId: "auth0|plain", limitUsd: 5, period: "daily" });
+  await seedConversation({ userId: "auth0|plain", title: "Private", messages: [{ role: "user", content: "hello" }] });
   invalidateAuth0Cache();
   h.calls.length = 0;
   h.down = false;
@@ -255,6 +263,19 @@ describe.each([["browser", browser], ["agent bridge", agent]] as [string, Caller
       expect(changed()).toBe(2);
       expect((await call(["admin"], "DELETE", KEEPER, {})).status).toBe(200);
       expect(changed()).toBe(3);
+    });
+
+    it("without the chat database: the right to delete is still asked first, and nothing is half deleted", async () => {
+      const url = process.env.CHAT_DATABASE_URL;
+      delete process.env.CHAT_DATABASE_URL;
+      try {
+        expect((await call(["user-admin"], "DELETE", BOSS, { purge: true })).status).toBe(403);
+        expect((await call(["user-admin"], "DELETE", PLAIN, { purge: true })).status).toBe(503);
+        expect(changed()).toBe(0);
+        expect((await call(["access-admin"], "GET", U)).body.some((u: any) => u.id === "auth0|plain")).toBe(true);
+      } finally {
+        process.env.CHAT_DATABASE_URL = url;
+      }
     });
 
     it("an admin role is recognised in any spelling, and an unanswered question is a no", async () => {
