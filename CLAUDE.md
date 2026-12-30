@@ -66,8 +66,22 @@ All routes except `/forbidden` and `/unauthorized` are protected by `middleware.
 4. **Non-admins are routed to the B2B customer portal, not `/forbidden`.** `/portal/*` (and `/api/portal/*`) are open to any authenticated user — a customer holds no role; their identity is the session email, matched to a Metakocka partner inside the portal (see the B2B Customer Portal module). A logged-in non-admin who hits any admin route is redirected to `/portal`. Admins who lack a specific section's role still get `/forbidden`. Portal paths are recognized by `isPortalPath()` in `lib/access.ts` and are intentionally absent from `ACCESS_RULES`.
 5. **Everything else needs a rule in `ACCESS_RULES`** (`lib/access.ts`): path, sections and, where they differ, methods. The same list gates the agent bridge. A path without a rule is refused (an API with a JSON 403, a page with `/forbidden`), and `tests/access-rules.test.ts` fails until a new page or route has one. The user and role routes (`/api/admin/users/*`, `/api/admin/roles/*`) also check for themselves (`lib/route-guard.ts`): role assignment needs `access-admin`; anything touching an admin role, and the email, password, blocked state or deletion of someone who holds one, needs `admin`; nobody can give themselves a role.
 
+**The login check** (`lib/login-check.ts`, called in `lib/proxy.ts` right after the session is read). The session cookie
+keeps the email and roles from the login, so with our own login service the middleware asks it once a minute per login
+whether they still hold: no → back to the login (an API gets 401), no answer and none in the last 10 minutes → 503,
+never a redirect. With an `AUTH0_DOMAIN` ending in `.auth0.com` it does nothing. The middleware runs on Edge: only web
+standards in that file.
+
+**Changes to an admin or an admin role** carry the super admin's own login (`actingHeaders(auth0)` from
+`lib/acting-token.ts`, the header `X-Acting-Token`); the login service refuses them without it. Add it to every new
+route that changes a user, a role or a role's permissions. Only in route handlers: it may renew the login, which writes
+the session cookie. With Auth0 it does nothing.
+
 Auth0 session client: `lib/auth.ts` (singleton `auth0`).  
 Auth0 Management API client: `lib/mgmt.ts` (singleton `ManagementClient`, lazy-initialized).
+
+Creating a user emails nobody (`verify_email: false`). The New User page has a tick box for that; it calls
+`send-password-reset` after the user exists. Never send a mail from the create route.
 
 > **Note:** Auth0's `users.create` requires a `username` field for Username-Password-Authentication connections. Omitting it causes a 400 "Missing required property: username" error.
 
@@ -1299,7 +1313,8 @@ Required in `.env.local`:
 
 ```
 AUTH0_SECRET
-AUTH0_ISSUER_BASE_URL
+AUTH0_DOMAIN                 # The login. Ending in .auth0.com = Auth0, anything else = our own login service (same API)
+AUTH0_ISSUER_BASE_URL        # The same as https://<AUTH0_DOMAIN>, no slash at the end; always change both together
 AUTH0_CLIENT_ID
 AUTH0_CLIENT_SECRET
 AUTH0_MGMT_CLIENT_ID
