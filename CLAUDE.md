@@ -69,7 +69,7 @@ All routes except `/forbidden` and `/unauthorized` are protected by `middleware.
 **The login check** (`lib/login-check.ts`, called in `lib/proxy.ts` right after the session is read). The session cookie
 keeps the email and roles from the login, so with our own login service the middleware asks it once a minute per login
 whether they still hold: no → back to the login (an API gets 401), no answer and none in the last 10 minutes → 503,
-never a redirect. One failed answer is asked again after 0.2 s before anyone is refused. With an `AUTH0_DOMAIN` ending in `.auth0.com` it does nothing. The middleware runs on Edge: only web
+never a redirect. One lost answer is asked again at once, before anyone is refused. With an `AUTH0_DOMAIN` ending in `.auth0.com` it does nothing. The middleware runs on Edge: only web
 standards in that file.
 
 **Changes to an admin or an admin role** carry the super admin's own login (`actingHeaders(auth0)` from
