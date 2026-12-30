@@ -13,6 +13,8 @@
 const FRESH_MS = 60_000;
 const KEEP_MS = 10 * 60_000;
 const RETRY_MS = 10_000;
+/** One failed answer is no outage: asked once more after this, for a second at most, before anyone is refused. */
+const SECOND_TRY_MS = 200;
 /** Paths a script calls: they get a status, not a redirect. */
 const API = /^\/(api|nextapi)(\/|$)/;
 
@@ -56,13 +58,22 @@ export async function loginStillTrue(idToken: string | undefined): Promise<Answe
 }
 
 async function ask(domain: string, idToken: string, key: string): Promise<Answer> {
+  const first = await askOnce(domain, idToken, key, 3000);
+  if (first !== "unknown") return first;
+  await new Promise(r => setTimeout(r, SECOND_TRY_MS));
+  const second = await askOnce(domain, idToken, key, 1000);
+  if (second === "unknown") quietUntil = Date.now() + RETRY_MS;
+  return second;
+}
+
+async function askOnce(domain: string, idToken: string, key: string, timeoutMs: number): Promise<Answer> {
   try {
     const res = await fetch(`https://${domain}/api/auth/session-check`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ client_id: process.env.AUTH0_CLIENT_ID, client_secret: process.env.AUTH0_CLIENT_SECRET, id_token: idToken }),
       cache: "no-store",
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (res.status === 401) throw new Error("the login service refuses this app: AUTH0_CLIENT_ID or AUTH0_CLIENT_SECRET is wrong. Nobody gets in until that is fixed");
     if (!res.ok) throw new Error(`the login service answered ${res.status}`);
@@ -71,7 +82,6 @@ async function ask(domain: string, idToken: string, key: string): Promise<Answer
     seen.set(key, { at: Date.now(), ok });
     return ok ? "yes" : "no";
   } catch (e) {
-    quietUntil = Date.now() + RETRY_MS;
     console.error("[login-check]", (e as Error).message);
     return "unknown";
   }
