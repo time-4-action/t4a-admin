@@ -558,6 +558,9 @@ export type PortalSubmission = Omit<
   published: boolean;
 };
 
+// The key of one open fill form (lib/preorder-submit.ts).
+export const isFormKey = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{32}$/.test(v);
+
 // One of the customer's preorders in a campaign (the fill page's preorder switcher).
 export type PortalPreorderRef = {
   id: string;
@@ -570,6 +573,25 @@ export type PortalPreorderRef = {
   updatedAt: string | null;
 };
 
+// A pending registration older than this can be retried: whoever ran it is gone (the
+// Metakocka calls of one attempt take at most two minutes), or Metakocka did not answer
+// and has had the time to store the order, so that the next lookup finds it.
+export const REGISTRATION_STALE_MS = 180_000;
+// The order is only sent within this time: sending it takes up to a minute, and it must be
+// over before the attempt counts as abandoned and another one may start.
+export const REGISTRATION_CREATE_MS = 100_000;
+
+export function isRegistrationStale(o: { state?: MkOrderState | null; lockedAt?: string | Date | null }): boolean {
+  if (o.state !== "pending") return false;
+  return !o.lockedAt || Date.now() - new Date(o.lockedAt).getTime() > REGISTRATION_STALE_MS;
+}
+
+/** The registration as one state for the admin: pending for too long is failed. */
+export function mkOrderReads(s: Pick<PreorderSubmission, "mkOrder" | "mkSalesOrder">): MkOrderState | "legacy" | null {
+  if (!s.mkOrder) return s.mkSalesOrder?.mkId ? "legacy" : null;
+  return isRegistrationStale(s.mkOrder) ? "failed" : s.mkOrder.state;
+}
+
 export function submissionStage(
   s: Pick<PreorderSubmission, "status" | "mkOrder" | "mkSalesOrder" | "resultPublishedToCustomer">,
 ): SubmissionStage {
@@ -577,7 +599,7 @@ export function submissionStage(
   if (s.resultPublishedToCustomer && s.mkSalesOrder?.mkId) return "published";
   if (s.mkOrder) {
     if (s.mkOrder.state === "created") return "registered";
-    if (s.mkOrder.state === "failed") return "registration-failed";
+    if (s.mkOrder.state === "failed" || isRegistrationStale(s.mkOrder)) return "registration-failed";
     return "registering";
   }
   // Legacy: an order pushed by hand counts as registered (and stays customer-visible).

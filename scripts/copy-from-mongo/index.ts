@@ -3,7 +3,8 @@
 //   DATABASE_URL  the new one
 //   --dry-run     do everything, then roll back
 //   --overwrite   also when the app has used this Postgres; what it wrote there is lost.
-//                 Only for a new try after going back to MongoDB, with the new app stopped.
+//                 Only for a new try after going back to MongoDB. Refused while the new app
+//                 runs, and for 3 minutes after.
 // Exit code 0 when every document is in Postgres, 1 when not (nothing is written then).
 import { MongoClient } from "mongodb";
 import { connect, errorText } from "@/lib/db";

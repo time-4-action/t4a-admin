@@ -298,6 +298,11 @@ const MIGRATIONS: string[] = [
   CREATE INDEX preorder_submissions_partner_idx ON preorder_submissions (partner_mk_id);
   CREATE INDEX preorder_submissions_mk_order_idx ON preorder_submissions ((mk_sales_order->>'mkId'));
   `,
+
+  /* 2: the fill form that last wrote a preorder (lib/preorder-submit.ts) */ `
+  ALTER TABLE preorder_submissions ADD COLUMN form_key text;
+  CREATE UNIQUE INDEX preorder_submissions_form_key_idx ON preorder_submissions (campaign_id, partner_mk_id, form_key);
+  `,
 ];
 
 // Bring the schema up to date. Safe when two processes boot at once: the second waits
@@ -309,11 +314,22 @@ export async function migrate(url = databaseUrl()): Promise<number> {
     return (await sql.begin(async (tx) => {
       const applied = await applyMigrations(tx);
       await tx`INSERT INTO data_move (event, at) VALUES ('in_use', now()) ON CONFLICT DO NOTHING`;
+      await noteRunning(tx);
       return applied;
     })) as number;
   } finally {
     await sql.end({ timeout: 5 });
   }
+}
+
+/** A sign of life for the copy script, which must not overwrite the data of a running app. */
+export async function noteRunning(sql: Sql = getSql()): Promise<void> {
+  await sql`INSERT INTO data_move (event, at) VALUES ('seen', now()) ON CONFLICT (event) DO UPDATE SET at = excluded.at`;
+}
+
+/** Called once, after migrate(). */
+export function keepNotingRunning(): void {
+  setInterval(() => void noteRunning().catch((err) => console.error("[db] sign of life not written:", errorText(err))), 60_000).unref();
 }
 
 /** The migrations inside a transaction the caller holds; returns how many were applied. */

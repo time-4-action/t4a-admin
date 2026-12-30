@@ -69,6 +69,7 @@ import {
   type PricingContext,
   type PortalPreorderRef,
 } from "@/types/preorder";
+import { compareEntries, forgetUnsaved, keepUnsaved, knownState, newFormKey, readUnsaved, savedEntries, settleEntries, type Known } from "./unsaved";
 
 type Mode = FillMode;
 
@@ -91,9 +92,16 @@ type LoadData = {
   frozen: PreorderCampaign | null;
   allocation?: AllocationResult;
   orderMkId?: string | null;
-  partner?: { name: string };
+  partner?: { mkId: string; name: string };
   preorders?: PortalPreorderRef[];
+  ofForm?: boolean; // the preorder this very form wrote (asked for with its key)
 };
+
+function arrivedText(s: PortalSubmission): string {
+  return s.status === "draft"
+    ? "Your preorder was submitted, and it has been unlocked for changes since. This is how it is saved now."
+    : "Your preorder was submitted.";
+}
 
 // The fill page URL of one of the customer's preorders in this campaign.
 function fillHref(campaignId: string, account: string, opts: { submission?: string | null; isNew?: boolean }): string {
@@ -128,6 +136,16 @@ export default function FillClient({
   // URL is pointed at it so a reload stays on the same preorder.
   const [subId, setSubId] = useState(initialSubmission);
   const subIdRef = useRef(initialSubmission);
+  // This form's key goes with every write: sent again, it is the same preorder.
+  const formKeyRef = useRef("");
+  // A submit was sent and no answer came. Until that is settled nothing can be changed:
+  // what is sent again must be what the first one sent.
+  const [unconfirmed, setUnconfirmed] = useState(false);
+  // The preorder as this page last read it: the server refuses to overwrite a newer one.
+  const knownRef = useRef<Known>(null);
+  // The server has another version than the entries on this page. Nothing is sent or
+  // thrown away until the customer has decided.
+  const [conflict, setConflict] = useState<PortalSubmission | null>(null);
   const [preorders, setPreorders] = useState<PortalPreorderRef[]>([]);
   const [campaign, setCampaign] = useState<PortalCampaign | null>(null);
   const [frozen, setFrozen] = useState<PreorderCampaign | null>(null);
@@ -157,14 +175,13 @@ export default function FillClient({
     setFrozen(data.frozen ?? null);
     setAllocation(data.allocation ?? null);
     setOrderMkId(data.orderMkId ?? null);
+    knownRef.current = knownState(data.submission);
     setSubmission(data.submission);
     setPreorders(data.preorders ?? []);
     setPartnerName(data.partner?.name ?? data.submission?.partnerName ?? "");
     setStatus(data.submission.status);
     setTerms(data.submission.terms ?? {});
-    const qmap: Record<string, number> = {};
-    for (const l of data.submission.lines ?? []) qmap[l.rowId] = l.qty;
-    setQuantities(qmap);
+    setQuantities(savedEntries(data.submission).quantities);
   }, []);
 
   const load = useCallback(async () => {
@@ -172,12 +189,21 @@ export default function FillClient({
     if (account) qs.set("account", account);
     if (subIdRef.current) qs.set("submission", subIdRef.current);
     else if (startNew) qs.set("new", "1");
+    formKeyRef.current ||= readUnsaved(campaignId, account, subIdRef.current)?.formKey ?? newFormKey();
+    qs.set("form", formKeyRef.current);
     const q = qs.toString();
     const r = await fetch(`/api/portal/preorder/campaigns/${campaignId}${q ? `?${q}` : ""}`, { cache: "no-store" });
     const data = await r.json();
     if (!r.ok) throw new Error(data?.error === "no-account" ? "no-account" : "not-found");
     return data as LoadData;
   }, [campaignId, account, startNew]);
+
+  // Whether the loaded preorder is the one that entries without an id belong to. Where
+  // several are allowed, one that is submitted already is another preorder.
+  const isMine = useCallback(
+    (data: LoadData) => data.ofForm || !!subIdRef.current || data.submission.status === "draft" || !data.campaign.allowMultiplePreorders,
+    [],
+  );
 
   // Remember which preorder this page is on once the server has given it an id.
   const multiple = !!campaign?.allowMultiplePreorders;
@@ -201,13 +227,39 @@ export default function FillClient({
         if (!mounted.current) return;
         applyLoad(data);
         setActiveTabId((data.frozen ?? data.campaign).tabs[0]?.id ?? null);
+        // Entries of this tab that the server had not confirmed when the page was left.
+        const server = data.submission;
+        const byId = server.id ? readUnsaved(campaignId, account, server.id) : null;
+        const left = byId ?? (!initialSubmission && isMine(data) ? readUnsaved(campaignId, account, "") : null);
+        formKeyRef.current = left?.formKey || formKeyRef.current;
+        if (!left || left.partnerMkId !== data.partner?.mkId) return;
+        const verdict = settleEntries(left, server, !!data.ofForm);
+        if (verdict === "arrived" || (data.campaign.status !== "open" && verdict !== "submitted")) {
+          if (verdict === "arrived" && left.submitting) setFlash(arrivedText(server));
+          forgetUnsaved(campaignId, account, server.id);
+          return;
+        }
+        setQuantities(left.quantities);
+        setTerms(left.terms);
+        if (verdict !== "mine") {
+          // The live sheet with this page's entries, as if nothing had been submitted.
+          setFrozen(null);
+          setAllocation(null);
+          setSubmission({ ...server, status: "draft", registration: { state: "none", canRetry: false }, published: false });
+          setStatus("draft");
+          setConflict(server);
+          // By now the page has an id, and a reload has to find them under it.
+          forgetUnsaved(campaignId, account, server.id);
+          keepUnsaved(campaignId, account, server.id, { ...left, submitting: false });
+        } else if (left.submitting) setUnconfirmed(true);
+        else setAutoState("pending");
       })
       .catch((e) => setError(e instanceof Error ? e.message : "error"))
       .finally(() => setLoading(false));
     return () => {
       mounted.current = false;
     };
-  }, [load, applyLoad]);
+  }, [load, applyLoad, isMine, initialSubmission, campaignId, account]);
 
   // While the order is being registered with Metakocka, poll until it settles.
   const registering = submission?.registration.state === "pending";
@@ -234,9 +286,9 @@ export default function FillClient({
   // Locked = view only; an admin must unlock it (revert to draft) to allow edits.
   const locked = useMemo(() => {
     if (!campaign) return false;
-    if (campaign.status !== "open") return true;
+    if (campaign.status !== "open" || unconfirmed || conflict) return true;
     return status === "submitted" || status === "confirmed";
-  }, [campaign, status]);
+  }, [campaign, status, unconfirmed, conflict]);
 
   // The sheet to render: the frozen snapshot once submitted (what was agreed), else
   // the live effective campaign.
@@ -297,21 +349,81 @@ export default function FillClient({
     [sheet, activeTabId],
   );
 
+  const partnerMkId = submission?.partnerMkId ?? "";
+  const keep = useCallback(
+    (submitting: boolean) => keepUnsaved(campaignId, account, subIdRef.current, { formKey: formKeyRef.current, known: knownRef.current, partnerMkId, quantities, terms, submitting }),
+    [campaignId, account, partnerMkId, quantities, terms],
+  );
+  const keepRef = useRef(keep);
+  useEffect(() => {
+    keepRef.current = keep;
+  }, [keep]);
+
+  // The submit without an answer had arrived (or another page submitted the same).
+  const showArrived = useCallback(
+    (data: LoadData) => {
+      forgetUnsaved(campaignId, account, data.submission.id);
+      applyLoad(data);
+      setUnconfirmed(false);
+      setAutoState("idle");
+      setFlash(arrivedText(data.submission));
+    },
+    [applyLoad, campaignId, account],
+  );
+  // Stop here and let the customer decide; what they entered stays.
+  const showConflict = useCallback(
+    (server: PortalSubmission) => {
+      keep(false);
+      setUnconfirmed(false);
+      setAutoState("idle");
+      setConflict(server);
+    },
+    [keep],
+  );
+
   const save = useCallback(
-    async (action: "save" | "submit") => {
+    async (action: "save" | "submit"): Promise<void> => {
       if (!campaign) return;
       setBusy(action);
       setError(null);
+      // Until an answer comes, a reload has to find out what became of the submit.
+      if (action === "submit") keep(true);
+      let answered = false;
       try {
-        const r = await fetch(`/api/portal/preorder/submissions`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ campaignId, submissionId: subIdRef.current || undefined, account: account || undefined, quantities, terms, action }),
-        });
-        const data = await r.json();
+        const send = () =>
+          fetch(`/api/portal/preorder/submissions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ campaignId, submissionId: subIdRef.current || undefined, formKey: formKeyRef.current, known: knownRef.current, account: account || undefined, quantities, terms, action }),
+          });
+        let r = await send();
+        let data = await r.json();
+        const settle = () =>
+          r.status === 409 && data.submission
+            ? settleEntries({ known: knownRef.current, quantities, terms, submitting: action === "submit" && unconfirmed }, data.submission, !!data.ofForm)
+            : null;
+        if (settle() === "mine") {
+          knownRef.current = knownState(data.submission);
+          subIdRef.current = data.submission.id;
+          r = await send();
+          data = await r.json();
+        }
+        const verdict = settle();
+        if (verdict === "choose" || verdict === "submitted") return showConflict(data.submission);
+        if (verdict === "arrived") {
+          subIdRef.current = data.submission.id;
+          return showArrived(await load());
+        }
+        // A 5xx says nothing about whether it was done, and neither does "no account": that is
+        // also the answer while the customer cannot be looked up.
+        answered = r.status < 500 && data?.error !== "no-account";
         if (r.status === 409 && data?.error === "locked") throw new Error("This preorder is locked. Please contact us to make changes.");
         if (!r.ok) throw new Error(data?.message ?? data?.error ?? "Save failed");
         if (data.submission?.id) subIdRef.current = data.submission.id;
+        knownRef.current = knownState(data.submission);
+        forgetUnsaved(campaignId, account, subIdRef.current);
+        setUnconfirmed(false);
+        setConflict(null);
         const dropped: string[] = data.dropped ?? [];
         if (action === "submit") {
           // Reload everything: the frozen sheet and registration state come from the server.
@@ -333,17 +445,52 @@ export default function FillClient({
         } else {
           setSubmission(data.submission);
           setStatus(data.submission.status);
+          setSavedAt(new Date());
+          setAutoState("saved");
           setFlash(dropped.length ? `Draft saved · ${dropped.length} item${dropped.length === 1 ? "" : "s"} kept aside (no longer offered to you)` : "Draft saved");
         }
         setTimeout(() => setFlash(null), 4500);
       } catch (e) {
+        if (action === "submit") {
+          setUnconfirmed(!answered);
+          if (!answered) return;
+          keep(false);
+        }
         setError(e instanceof Error ? e.message : "Save failed");
       } finally {
         setBusy(null);
       }
     },
-    [campaign, campaignId, account, quantities, terms, load, applyLoad],
+    [campaign, campaignId, account, quantities, terms, unconfirmed, load, applyLoad, keep, showArrived, showConflict],
   );
+
+  // After a submit without an answer: it may have arrived, so look first, then send the
+  // same again. The server recognises the form and never submits it twice.
+  const settleSubmit = useCallback(async () => {
+    setBusy("submit");
+    const fresh = await load().catch(() => null);
+    const verdict = fresh && isMine(fresh) ? settleEntries({ known: knownRef.current, quantities, terms, submitting: true }, fresh.submission, !!fresh.ofForm) : "mine";
+    if (!fresh || verdict === "mine") return save("submit");
+    if (verdict === "arrived") showArrived(fresh);
+    else showConflict(fresh.submission);
+    setBusy(null);
+  }, [load, isMine, save, quantities, terms, showArrived, showConflict]);
+
+  // The customer's choice: go on with the entries on this page, or with the server's.
+  function keepMine() {
+    if (!conflict) return;
+    knownRef.current = knownState(conflict);
+    subIdRef.current = conflict.id;
+    setSubmission(conflict);
+    setConflict(null);
+    setAutoState("pending");
+  }
+  function dropMine() {
+    if (!conflict) return;
+    forgetUnsaved(campaignId, account, conflict.id);
+    reloadingRef.current = true;
+    window.location.href = fillHref(campaignId, account, { submission: conflict.id });
+  }
 
   // Autosave the draft: every change after the first load is saved 1.2 s after the
   // customer stops typing (never while another save / submit is in flight, never once
@@ -356,6 +503,7 @@ export default function FillClient({
     if (!loadedRef.current) return;
     if (locked) return;
     dirtyRef.current = true;
+    keep(false);
     setAutoState("pending");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [quantities, terms]);
@@ -372,17 +520,32 @@ export default function FillClient({
         const r = await fetch(`/api/portal/preorder/submissions`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ campaignId, submissionId: subIdRef.current || undefined, account: account || undefined, quantities, terms, action: "save" }),
+          body: JSON.stringify({ campaignId, submissionId: subIdRef.current || undefined, formKey: formKeyRef.current, known: knownRef.current, account: account || undefined, quantities, terms, action: "save" }),
         });
         const data = await r.json().catch(() => ({}));
+        if (r.status === 409 && data.submission) {
+          const verdict = settleEntries({ known: knownRef.current, quantities, terms, submitting: false }, data.submission, !!data.ofForm);
+          // Typed more while this was on its way: that was not submitted.
+          const more = verdict === "arrived" && dirtyRef.current;
+          if (verdict === "choose" || verdict === "submitted" || more) return setConflict(data.submission);
+          knownRef.current = knownState(data.submission);
+          subIdRef.current = data.submission.id;
+          if (verdict === "arrived") return showArrived(await load());
+          return setAutoState("pending");
+        }
         if (!r.ok) throw new Error(data?.message ?? data?.error ?? "Autosave failed");
         if (data.submission) {
           if (data.submission.id) subIdRef.current = data.submission.id;
+          knownRef.current = knownState(data.submission);
           setSubmission(data.submission);
           setStatus(data.submission.status);
         }
         setSavedAt(new Date());
         setAutoState(dirtyRef.current ? "pending" : "saved");
+        // A submit that started meanwhile keeps its own note.
+        if (readUnsaved(campaignId, account, "")?.submitting || readUnsaved(campaignId, account, subIdRef.current)?.submitting) return;
+        forgetUnsaved(campaignId, account, subIdRef.current);
+        if (dirtyRef.current) keepRef.current(false);
       } catch {
         setAutoState("error");
       }
@@ -390,6 +553,18 @@ export default function FillClient({
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoState, quantities, terms, locked, busy, campaignId, account]);
+
+  // Closing the tab would lose entries that could not be saved.
+  const reloadingRef = useRef(false); // a reload in this tab keeps them
+  const atRisk = unconfirmed || !!conflict || (autoState === "error" && !locked);
+  useEffect(() => {
+    if (!atRisk) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      if (!reloadingRef.current) e.preventDefault();
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [atRisk]);
 
   const retryRegistration = useCallback(async () => {
     if (!submission?.id) return;
@@ -744,7 +919,7 @@ export default function FillClient({
                   <CheckCircle2 className="w-3 h-3" /> Submitted{submission?.submittedAt ? ` ${fmtDate(submission.submittedAt)}` : ""}
                 </span>
               )}
-              {locked && (
+              {locked && !unconfirmed && !conflict && (
                 <span className="inline-flex items-center gap-1 text-muted-foreground font-medium">
                   <Lock className="w-3 h-3" /> Locked
                 </span>
@@ -805,6 +980,17 @@ export default function FillClient({
           {/* Sheet */}
           <div className="min-w-0">
 
+            {conflict && (
+              <ConflictCard
+                saved={conflict}
+                mine={{ quantities, terms }}
+                campaign={campaign}
+                href={fillHref(campaignId, account, { submission: conflict.id })}
+                onKeepMine={keepMine}
+                onUseSaved={dropMine}
+              />
+            )}
+
             {published && allocation && (
               <YourOrderCard allocation={allocation} currency={currency} orderMkId={orderMkId} pricing={sheet?.pricing} />
             )}
@@ -830,7 +1016,11 @@ export default function FillClient({
               {locked && !submitted && (
                 <div className="bg-muted/30 px-4 py-2.5 text-[13px] text-muted-foreground flex items-center gap-2">
                   <Lock className="w-4 h-4 shrink-0" />
-                  This campaign is closed. You&rsquo;re viewing your preorder as it was saved.
+                  {conflict
+                    ? "This is what you entered on this page. Nothing of it is lost; it can be changed again once you have decided."
+                    : unconfirmed
+                    ? "This is what you submitted. It can\u2019t be changed until we know whether it arrived."
+                    : "This campaign is closed. You\u2019re viewing your preorder as it was saved."}
                 </div>
               )}
               {locked && submitted && (
@@ -938,7 +1128,27 @@ export default function FillClient({
                 Minimum order value: <span className="font-medium text-foreground">{fmtMoney(campaign.effective.minOrderAmount, currency)}</span>
               </p>
             )}
-            {locked ? (
+            {conflict ? (
+              <div className="p-3 text-[12px] text-amber-900 dark:text-amber-200 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                {conflict.status === "draft" ? "Choose first which version of this preorder you want to keep." : "This preorder was already submitted. What you entered here was not sent."}
+              </div>
+            ) : unconfirmed ? (
+              <div className="p-3 space-y-2" role="alert">
+                <p className="text-[13px] font-medium text-amber-900 dark:text-amber-200 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" /> We don&rsquo;t know yet whether your preorder arrived
+                </p>
+                <p className="text-[12px] text-muted-foreground">
+                  The connection was lost while you were submitting. Everything you entered is kept here. Try again: your preorder will not be submitted twice.
+                </p>
+                <Button className="w-full" onClick={settleSubmit} disabled={busy !== null}>
+                  {busy === "submit" ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />} Try again
+                </Button>
+                <p className="text-[11px] text-muted-foreground text-center">
+                  Still not working? <button type="button" className="underline" onClick={() => { reloadingRef.current = true; window.location.reload(); }}>Reload the page</button>
+                </p>
+              </div>
+            ) : locked ? (
               <div className="p-3 space-y-2">
                 <div className="text-[12px] text-muted-foreground flex items-start gap-2">
                   <Lock className="w-3.5 h-3.5 mt-0.5 shrink-0" />
@@ -1308,6 +1518,97 @@ function ViewRow({ label, value, className }: { label: string; value?: string | 
       <dt className="text-[11px] font-medium text-muted-foreground">{label}</dt>
       <dd className="text-[13px] text-foreground break-words">{value || "—"}</dd>
     </div>
+  );
+}
+
+// Two versions of one preorder: the entries on this page and what the server has. Only the
+// differences are listed.
+function ConflictCard({
+  saved,
+  mine,
+  campaign,
+  href,
+  onKeepMine,
+  onUseSaved,
+}: {
+  saved: PortalSubmission;
+  mine: { quantities: Record<string, number>; terms: PreorderTerms };
+  campaign: PortalCampaign;
+  href: string;
+  onKeepMine: () => void;
+  onUseSaved: () => void;
+}) {
+  const theirs = savedEntries(saved);
+  const diff = compareEntries(mine, theirs);
+  const products = new Map(flattenRows(campaign).map(({ row }) => [row.id, row]));
+  const draft = saved.status === "draft";
+  const when = (v?: string | null) => (v ? new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeStyle: "short" }).format(new Date(v)) : "");
+  const rows = [
+    ...diff.rowIds.map((id) => ({
+      key: id,
+      label: products.get(id)?.name || saved.lines.find((l) => l.rowId === id)?.code || "Item no longer offered",
+      code: products.get(id)?.code,
+      here: String(mine.quantities[id] || 0),
+      there: String(theirs.quantities[id] || 0),
+    })),
+    ...(diff.deliveryDate ? [{ key: "date", label: "Requested delivery", code: "", here: fmtDate(mine.terms.deliveryDate) || "none", there: fmtDate(theirs.terms.deliveryDate) || "none" }] : []),
+    ...(diff.comment ? [{ key: "comment", label: "Comment", code: "", here: mine.terms.comment || "none", there: theirs.terms.comment || "none" }] : []),
+  ];
+  return (
+    <section role="alert" className="mb-4 rounded-2xl border border-amber-300 dark:border-amber-800 bg-surface overflow-hidden">
+      <div className="px-4 py-3 bg-amber-50/70 dark:bg-amber-950/30 flex items-start gap-2.5">
+        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+        <div className="min-w-0 space-y-1">
+          <h2 className="text-[13px] font-semibold text-amber-900 dark:text-amber-200">
+            {draft ? "This preorder was also changed somewhere else" : "This preorder was already submitted"}
+          </h2>
+          <p className="text-[12px] text-muted-foreground">
+            {draft
+              ? "The saved version is newer than the one your entries on this page started from. Choose which one to keep."
+              : "What you entered on this page is different and was not sent. To change the submitted preorder, open it and request changes. Your entries stay here until you discard them."}
+          </p>
+        </div>
+      </div>
+      <div className="max-h-80 overflow-auto">
+        <table className="w-full text-[12px]">
+          <thead>
+            <tr className="text-[11px] text-muted-foreground border-b border-border/60">
+              <th className="px-4 py-2 text-left font-medium">What differs</th>
+              <th className="px-4 py-2 text-right font-medium">On this page</th>
+              <th className="px-4 py-2 text-right font-medium">
+                {draft ? "Saved" : "Submitted"} {when(draft ? saved.updatedAt : saved.submittedAt)}
+              </th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-border/60">
+            {rows.map((r) => (
+              <tr key={r.key}>
+                <td className="px-4 py-2 text-foreground">
+                  {r.label} {r.code && <span className="text-[11px] text-muted-foreground font-mono">{r.code}</span>}
+                </td>
+                <td className="px-4 py-2 text-right tabular-nums break-words">{r.here}</td>
+                <td className="px-4 py-2 text-right tabular-nums break-words">{r.there}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="px-4 py-3 border-t border-border/60 flex flex-wrap gap-2">
+        {draft ? (
+          <>
+            <Button size="sm" onClick={onKeepMine}>Keep what is on this page</Button>
+            <Button size="sm" variant="outline" onClick={onUseSaved}>Use the saved version</Button>
+          </>
+        ) : (
+          <>
+            <Button size="sm" asChild>
+              <a href={href} target="_blank" rel="noopener">Open the submitted preorder <ExternalLink className="w-3.5 h-3.5" /></a>
+            </Button>
+            <Button size="sm" variant="outline" onClick={onUseSaved}>Discard these entries</Button>
+          </>
+        )}
+      </div>
+    </section>
   );
 }
 

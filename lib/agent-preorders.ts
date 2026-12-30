@@ -82,7 +82,7 @@ async function campaignStats(ids: string[]): Promise<Map<string, { counts: Agent
     if (s.status in e.counts) e.counts[s.status as SubmissionStatus] += 1;
     const facts = {
       status: s.status,
-      mkOrder: s.mkOrder?.state ? { state: s.mkOrder.state, buyerOrder: "", attempts: 0 } : null,
+      mkOrder: s.mkOrder?.state ? { state: s.mkOrder.state, buyerOrder: "", attempts: 0, lockedAt: s.mkOrder.lockedAt?.toISOString() ?? null } : null,
       mkSalesOrder: s.mkSalesOrder?.mkId ? { mkId: s.mkSalesOrder.mkId, countCode: "" } : null,
       resultPublishedToCustomer: !!s.resultPublishedToCustomer,
     };

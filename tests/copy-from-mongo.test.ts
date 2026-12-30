@@ -7,7 +7,7 @@ import path from "node:path";
 import { Decimal128, Long, MongoClient, ObjectId, type Db } from "mongodb";
 import type postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { connect, getSql, migrate } from "@/lib/db";
+import { connect, getSql, migrate, noteRunning } from "@/lib/db";
 import { findPreset } from "@/models/builder-preset";
 import { findSubmission } from "@/lib/preorder";
 import { getVatSettings } from "@/lib/vat-settings";
@@ -154,6 +154,13 @@ describe.skipIf(!URI)("copy from MongoDB", () => {
     await migrate(); // what the app does at start
     await updateSubmission(String(oldSubmission._id), { status: "confirmed" });
     for (const dryRun of [true, false]) await expect(copyFromMongo(mongo, sql, { dryRun })).rejects.toThrow("already started");
+    // Not even an overwrite while it runs: its last sign of life is less than 3 minutes old.
+    for (const dryRun of [true, false]) await expect(copyFromMongo(mongo, sql, { dryRun, overwrite: true })).rejects.toThrow(/ran on this database \d+ s ago/);
+    await sql`UPDATE data_move SET at = now() - interval '4 minutes' WHERE event = 'seen'`;
+    await expect(copyFromMongo(mongo, sql, { dryRun: false })).rejects.toThrow("already started");
+    await noteRunning();
+    await expect(copyFromMongo(mongo, sql, { dryRun: false, overwrite: true })).rejects.toThrow("Stop it and try again");
+    await sql`UPDATE data_move SET at = now() - interval '4 minutes' WHERE event = 'seen'`;
     expect((await get(submissions, String(oldSubmission._id))).status).toBe("confirmed");
     expect((await copyFromMongo(mongo, sql, { dryRun: false, overwrite: true })).ok).toBe(true);
     expect((await get(submissions, String(oldSubmission._id))).status).toBe("submitted");

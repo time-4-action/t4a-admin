@@ -8,7 +8,8 @@
 //   • Every run makes Postgres equal to MongoDB: it empties the tables and fills them
 //     again. So copy once while the old app runs, and again after stopping it.
 //   • It refuses when that would undo work: once the app has started on this database, or
-//     when there are rows it did not copy. `overwrite` runs it all the same.
+//     when there are rows it did not copy. `overwrite` runs it all the same, but never
+//     while the app is running there.
 //   • Records are read the way the app read them: old documents get the defaults of
 //     fields added later (a preorder without `seq` is preorder 1). What that changes or
 //     leaves out is listed by field, with the ids of the documents.
@@ -79,6 +80,7 @@ export async function copyFromMongo(mongo: Db, sql: postgres.Sql, o: { dryRun: b
       await applyMigrations(tx);
       const reason = o.overwrite ? null : await inUse(tx);
       if (reason) throw new Error(`${reason}. Copying would undo what was done there; see --overwrite`);
+      await refuseWhileRunning(tx);
       const collections: CollectionResult[] = [];
       for (const [collection, table] of COLLECTIONS) collections.push(await copyCollection(mongo, tx, collection, table));
       const known = new Set(COLLECTIONS.map(([c]) => c));
@@ -98,6 +100,13 @@ export async function copyFromMongo(mongo: Db, sql: postgres.Sql, o: { dryRun: b
     if (!(err instanceof Rollback)) throw err;
   }
   return result!;
+}
+
+// The app gives a sign of life every minute (lib/db.ts).
+async function refuseWhileRunning(tx: postgres.TransactionSql): Promise<void> {
+  const [seen] = await tx<{ seconds: number }[]>`
+    SELECT extract(epoch FROM now() - at)::int AS seconds FROM data_move WHERE event = 'seen' AND at > now() - interval '3 minutes'`;
+  if (seen) throw new Error(`The app ran on this database ${seen.seconds} s ago. Stop it and try again 3 minutes later`);
 }
 
 async function inUse(tx: postgres.TransactionSql): Promise<string | null> {

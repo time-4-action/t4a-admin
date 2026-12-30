@@ -67,7 +67,7 @@ export const POST = agentWriteRoute<Ctx>(async (w, { params }) => {
       const out = await registerSubmissionOrder(id, { reprice: reprice === true }, actor);
       if (out.kind === "not-found") return agentError("submission not found", 404);
       if (out.kind === "refused") return agentError(out.error, out.status);
-      if (out.result.state === "pending") return agentError("The Metakocka order is still being registered — check again in a moment.", 409);
+      if (out.result.state === "pending") return agentError("The Metakocka order is still being registered — check again in a few minutes.", 409);
       if (out.result.state !== "created") return agentError(`Metakocka order registration failed: ${out.result.error ?? "unknown error"}`, 502);
       break;
     }

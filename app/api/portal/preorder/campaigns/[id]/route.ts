@@ -40,6 +40,9 @@ type RouteParams = { params: Promise<{ id: string }> };
 // A partner may hold several preorders in one campaign (`allowMultiplePreorders`):
 // `?submission=<id>` opens one of them, `?new=1` a fresh one (their open draft if they
 // have one), neither = the open draft, else the latest. `preorders` lists them all.
+// `?form=<key>` comes from a page that is opened again and does not know whether its last
+// write arrived: the preorder that form wrote goes first. `ofForm` says whether the
+// preorder in the answer was last written by that form.
 export async function GET(req: Request, { params }: RouteParams) {
   const { id } = await params;
   const qs = new URL(req.url).searchParams;
@@ -58,6 +61,9 @@ export async function GET(req: Request, { params }: RouteParams) {
   // A new preorder: their open draft if there is one, else an empty sheet (the first
   // save creates it).
   if (startNew) subDoc = subs.find((s) => s.status === "draft") ?? null;
+  const form = qs.get("form");
+  if (form && !wanted) subDoc = subs.find((s) => s.formKey === form) ?? subDoc;
+  const ofForm = !!form && subDoc?.formKey === form;
 
   // Invite boundary: the partner must have UNLOCKED this campaign (access grant) or
   // already have a submission on it. Otherwise it's invisible to them — no market,
@@ -105,7 +111,7 @@ export async function GET(req: Request, { params }: RouteParams) {
     status: s.status,
     stage: submissionStage({
       status: s.status,
-      mkOrder: s.mkOrder?.state ? { state: s.mkOrder.state, buyerOrder: "", attempts: 0 } : null,
+      mkOrder: s.mkOrder?.state ? { state: s.mkOrder.state, buyerOrder: "", attempts: 0, lockedAt: s.mkOrder.lockedAt?.toISOString() ?? null } : null,
       mkSalesOrder: s.mkSalesOrder?.mkId ? { mkId: s.mkSalesOrder.mkId, countCode: s.mkSalesOrder.countCode } : null,
       resultPublishedToCustomer: s.resultPublishedToCustomer,
     }),
@@ -126,7 +132,7 @@ export async function GET(req: Request, { params }: RouteParams) {
       );
     }
     const visible = isOrderCustomerVisible({
-      mkOrder: subDoc.mkOrder?.state ? { state: subDoc.mkOrder.state, buyerOrder: "", attempts: 0 } : null,
+      mkOrder: subDoc.mkOrder?.state ? { state: subDoc.mkOrder.state, buyerOrder: "", attempts: 0, lockedAt: subDoc.mkOrder.lockedAt?.toISOString() ?? null } : null,
       mkSalesOrder: subDoc.mkSalesOrder?.mkId ? { mkId: subDoc.mkSalesOrder.mkId, countCode: subDoc.mkSalesOrder.countCode } : null,
       resultPublishedToCustomer: subDoc.resultPublishedToCustomer,
     });
@@ -137,6 +143,7 @@ export async function GET(req: Request, { params }: RouteParams) {
   return NextResponse.json({
     campaign: toPortalCampaignView(effective),
     submission,
+    ofForm,
     preorders,
     frozen,
     ...(allocation ? { allocation, orderMkId: subDoc?.mkSalesOrder?.mkId ?? null } : {}),

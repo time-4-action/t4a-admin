@@ -117,7 +117,8 @@ Keep to these, whatever happens:
   includes dependency updates (in this repository #53).
 - The old t4a-admin never runs next to the new t4a-chat: it would show old usage and set limits that t4a-chat
   does not see. So the way back is always for both.
-- Never `--overwrite` while a new version runs: what people wrote in it would be lost.
+- Never `--overwrite` while a new version runs: what people wrote in it would be lost. Both copies refuse it, up to
+  3 minutes after that version last ran.
 
 **Before** (users notice nothing)
 
@@ -265,11 +266,12 @@ repository). Keep both `hold-deploy` files until then and remove each just befor
 To try again, revert the reverts on a branch and start at step 3. Delete both `previous-image` files before
 step 4: the old code now runs from the images of the reverts. Every copy, the dry runs and the final ones too, now
 needs `--overwrite` (`copy chat --overwrite`, `copy admin --overwrite`), because the apps have started on Postgres
-before. t4a-chat's refuses for 3 minutes after its new version last ran.
+before. Each refuses for 3 minutes after its new version last ran.
 
-**After trouble with the database**, now or later: a preorder that stays on "Registering" for more than 3 minutes
-or says that its registration failed may have its order in Metakocka already. Retry it on its page: that looks the
-order up and links it. Do not unlock it first.
+**After a registration that failed or got no answer**, for example after trouble with the database or Metakocka: the
+order may be in Metakocka all the same. Wait 5 minutes, look in Metakocka for the preorder's `buyer_order` (it is on the
+preorder's page, `T4A…`), then use "Register in Metakocka" there: it looks the order up first, and links it or creates
+it. Do not unlock the preorder before that.
 
 **Once it has proved itself**, remove `MONGODB_URI`, `copy-from-mongo.cjs`, `docker-compose.mongo.yaml`,
 `previous-image` and the `mongo` network on the server, and here the copy script with its test, the `mongodb` and

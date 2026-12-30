@@ -95,7 +95,7 @@ export async function customerPreorderActivity(ids: string[]): Promise<Record<st
     const { a, row } = entry(s.partnerMkId, s.campaignId);
     row.stage = submissionStage({
       status: s.status,
-      mkOrder: s.mkOrder?.state ? { state: s.mkOrder.state, buyerOrder: s.mkOrder.buyerOrder ?? "", attempts: s.mkOrder.attempts ?? 0 } : null,
+      mkOrder: s.mkOrder?.state ? { state: s.mkOrder.state, buyerOrder: s.mkOrder.buyerOrder ?? "", attempts: s.mkOrder.attempts ?? 0, lockedAt: s.mkOrder.lockedAt?.toISOString() ?? null } : null,
       mkSalesOrder: s.mkSalesOrder?.mkId ? { mkId: s.mkSalesOrder.mkId, countCode: s.mkSalesOrder.countCode } : null,
       resultPublishedToCustomer: !!s.resultPublishedToCustomer,
     });
@@ -137,7 +137,7 @@ async function campaignFacts(campaignId: string): Promise<CampaignFacts> {
       subs.map((s) => {
         const stage = submissionStage({
           status: s.status,
-          mkOrder: s.mkOrder?.state ? { state: s.mkOrder.state, buyerOrder: "", attempts: 0 } : null,
+          mkOrder: s.mkOrder?.state ? { state: s.mkOrder.state, buyerOrder: "", attempts: 0, lockedAt: s.mkOrder.lockedAt?.toISOString() ?? null } : null,
           mkSalesOrder: s.mkSalesOrder?.mkId ? { mkId: s.mkSalesOrder.mkId, countCode: s.mkSalesOrder.countCode } : null,
           resultPublishedToCustomer: s.resultPublishedToCustomer,
         });

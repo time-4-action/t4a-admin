@@ -16,7 +16,9 @@ import "server-only";
 // order up by), and a LOOKUP BEFORE EVERY CREATE — including the first one — so an
 // order MK committed while our response was lost is adopted, never duplicated. A
 // lookup that is inconclusive (MK unreachable) fails the attempt rather than creating
-// blind. All Metakocka calls go through a small port so tests can inject a fake.
+// blind. A create that got no answer stays `pending` for REGISTRATION_STALE_MS: MK may
+// still be storing the order, and until then no lookup can tell. All Metakocka calls go
+// through a small port so tests can inject a fake.
 
 import { cached, invalidateCached } from "@/lib/auth0-cache";
 import {
@@ -29,7 +31,7 @@ import {
   type SalesOrderLookup,
 } from "@/lib/metakocka";
 import { connectionLost, errorText, getSql, jsonParam, retryLost } from "@/lib/db";
-import { findCampaign, findSubmission, REGISTRATION_STALE_MS, snapshotView, toId } from "@/lib/preorder";
+import { findCampaign, findSubmission, snapshotView, toId } from "@/lib/preorder";
 import { allocationFromDocument, orderHash } from "@/lib/preorder-snapshot";
 import { submissions, updateSubmission, type IPreorderSubmission } from "@/models/preorder-submission";
 import type { DocDetail, MkPartner, MkSalesOrderResult } from "@/types/documents";
@@ -37,8 +39,11 @@ import {
   buyerOrderKey,
   campaignFromSnapshot,
   computeTabTotals,
+  isRegistrationStale,
   snapshotQuantities,
   CUSTOMER_KIND_LABELS,
+  REGISTRATION_CREATE_MS,
+  REGISTRATION_STALE_MS,
   VAT_SOURCE_LABELS,
   type AllocationResult,
   type MkOrderState,
@@ -113,7 +118,7 @@ async function acquireLock(id: string, now: Date): Promise<IPreorderSubmission |
   const sql = getSql();
   const [taken] = await sql`
     UPDATE preorder_submissions
-    SET mk_order = mk_order || ${jsonParam(sql, { state: "pending", lockedAt: now, lastAttemptAt: now })}
+    SET mk_order = mk_order || ${jsonParam(sql, { state: "pending", lastError: null, lockedAt: now, lastAttemptAt: now })}
                  || jsonb_build_object('attempts', coalesce((mk_order->>'attempts')::int, 0) + 1),
         updated_at = ${new Date()}
     WHERE id = ${id} AND status <> 'draft'
@@ -140,7 +145,7 @@ async function finishAttempt(id: string, mkOrder: Record<string, unknown>, mkSal
   const sql = getSql();
   const [row] = await retryLost(() => sql<{ done: boolean }[]>`
     UPDATE preorder_submissions
-    SET mk_order = mk_order || ${jsonParam(sql, { ...mkOrder, lockedAt: null })},
+    SET mk_order = mk_order || ${jsonParam(sql, { lockedAt: null, ...mkOrder })},
         mk_sales_order = CASE WHEN mk_order IS NULL THEN mk_sales_order ELSE coalesce(${jsonParam(sql, mkSalesOrder)}, mk_sales_order) END,
         updated_at = ${new Date()}
     WHERE id = ${id}
@@ -158,6 +163,14 @@ function markCreated(id: string, order: { mkId: string; countCode: string; total
 
 function markFailed(id: string, error: string, buyerOrder: string) {
   return finishAttempt(id, { state: "failed", lastError: error.slice(0, 500), buyerOrder });
+}
+
+const TOO_SLOW = "The registration took too long, so no order was sent to Metakocka. Register it again.";
+const UNANSWERED = "Metakocka did not answer, so it may still be storing the order.";
+
+// No retry and no unlock for REGISTRATION_STALE_MS from now; both look the order up then.
+function markUnanswered(id: string, error: string, buyerOrder: string) {
+  return finishAttempt(id, { state: "pending", lastError: `${UNANSWERED} (${error})`.slice(0, 500), buyerOrder, lockedAt: new Date() });
 }
 
 // Build the put_document payload from the FROZEN snapshot: the order contains exactly
@@ -313,6 +326,15 @@ async function register(submissionId: string, actor: SubmitActor, opts: Register
     await markFailed(id, built.error, key);
     return { state: "failed", error: built.error };
   }
+  // Nothing may reach Metakocka after someone else could take the lock (see
+  // REGISTRATION_CREATE_MS).
+  const lockAge = Date.now() - new Date(current.mkOrder?.lockedAt ?? now).getTime();
+  if (lockAge > REGISTRATION_CREATE_MS) {
+    // Too old to be surely ours: the next attempt settles it.
+    if (lockAge >= REGISTRATION_STALE_MS - 10_000) return { state: "pending", error: TOO_SLOW };
+    await markFailed(id, TOO_SLOW, key);
+    return { state: "failed", error: TOO_SLOW };
+  }
   const res = await port.create(built.input);
   if (res.ok) {
     await markCreated(id, res.order, actor, key);
@@ -325,8 +347,14 @@ async function register(submissionId: string, actor: SubmitActor, opts: Register
     await markCreated(id, { mkId: again.order.mkId, countCode: again.order.countCode, totalPrice: again.order.sumAll ?? null }, actor, key);
     return { state: "created", mkId: again.order.mkId, countCode: again.order.countCode, adopted: true };
   }
-  await markFailed(id, res.error, key);
-  return { state: "failed", error: res.error };
+  // 4. Refused (a 4xx, or 422 for an error in MK's own envelope): there is no order.
+  // Anything else, like our timeout, says nothing about it.
+  if (res.status >= 400 && res.status < 500 && res.status !== 408) {
+    await markFailed(id, res.error, key);
+    return { state: "failed", error: res.error };
+  }
+  await markUnanswered(id, res.error, key);
+  return { state: "pending", error: UNANSWERED };
 }
 
 // ── reading the live order ────────────────────────────────────────────────────
@@ -405,11 +433,18 @@ export async function publishResult(
 
 // ── admin unlock ──────────────────────────────────────────────────────────────
 
-const STILL_REGISTERING = "The Metakocka order is still being registered — try again in a moment.";
+function stillRegistering(doc: IPreorderSubmission): string {
+  const at = doc.mkOrder?.lockedAt ? new Date(doc.mkOrder.lockedAt).getTime() : 0;
+  const minutes = Math.max(1, Math.ceil((at + REGISTRATION_STALE_MS - Date.now()) / 60_000));
+  return `The Metakocka order is still being registered — try again in ${minutes === 1 ? "a minute" : `${minutes} minutes`}.`;
+}
+
+export const CHANGED_MEANWHILE = "This preorder was changed by someone else meanwhile. Look at it again before you unlock it.";
 
 export type UnlockUnregisteredResult = { ok: true } | { ok: false; status: number; error: "registering" | "order-attached" | "lookup-failed"; message: string; countCode?: string };
 
-// Unlock a preorder whose registration `failed`, or was abandoned while `pending`.
+// Unlock a preorder whose registration `failed`, or is `pending` for too long: abandoned,
+// or Metakocka never answered.
 // Metakocka can have its order all the same (only the answer was lost), and the customer's
 // next submit would then create a second one. So the order is looked up first, as a retry
 // does, and with the lock a retry takes: found, it is linked and the preorder stays locked,
@@ -417,7 +452,7 @@ export type UnlockUnregisteredResult = { ok: true } | { ok: false; status: numbe
 export async function unlockUnregistered(doc: IPreorderSubmission, actor: SubmitActor, opts: { port?: MkOrderPort } = {}): Promise<UnlockUnregisteredResult> {
   const now = new Date();
   const locked = await acquireLock(doc._id, now);
-  if (!locked) return { ok: false, status: 409, error: "registering", message: STILL_REGISTERING };
+  if (!locked) return { ok: false, status: 409, error: "registering", message: stillRegistering(doc) };
 
   const key = buyerOrderKey(String(locked._id), locked.submitRevision || 1);
   const found = await (opts.port ?? realMkPort).getByBuyerOrder(key);
@@ -437,7 +472,7 @@ export async function unlockUnregistered(doc: IPreorderSubmission, actor: Submit
         result_published_to_customer = false, published_hash = NULL, updated_at = ${new Date()}
     WHERE id = ${doc._id} AND mk_order->>'lockedAt' = ${now.toISOString()}
     RETURNING id`;
-  return unlocked ? { ok: true } : { ok: false, status: 409, error: "registering", message: STILL_REGISTERING };
+  return unlocked ? { ok: true } : { ok: false, status: 409, error: "registering", message: stillRegistering(doc) };
 }
 
 // Move the linked order to the preorder's history and unlock it, in one step: in between,
@@ -445,16 +480,15 @@ export async function unlockUnregistered(doc: IPreorderSubmission, actor: Submit
 export async function detachSalesOrder(
   doc: IPreorderSubmission,
   opts: { deleteInMk: boolean; actor: SubmitActor; reason?: string | null; port?: MkOrderPort },
-): Promise<{ ok: true; deletedInMk: boolean } | { ok: false; status: number; error: string }> {
-  if (doc.mkOrder?.state === "pending") {
-    const stale = doc.mkOrder.lockedAt && Date.now() - new Date(doc.mkOrder.lockedAt).getTime() > REGISTRATION_STALE_MS;
-    if (!stale) return { ok: false, status: 409, error: STILL_REGISTERING };
+): Promise<{ ok: true; deletedInMk: boolean } | { ok: false; status: number; error: "registering" | "delete-failed" | "changed"; message: string }> {
+  if (doc.mkOrder?.state === "pending" && !isRegistrationStale(doc.mkOrder)) {
+    return { ok: false, status: 409, error: "registering", message: stillRegistering(doc) };
   }
   const ref = doc.mkSalesOrder?.mkId ? doc.mkSalesOrder : null;
   let deletedInMk = false;
   if (ref && opts.deleteInMk) {
     const res = await (opts.port ?? realMkPort).delete(ref.mkId);
-    if (!res.ok) return { ok: false, status: res.status, error: `Could not delete the Metakocka order: ${res.error}` };
+    if (!res.ok) return { ok: false, status: res.status, error: "delete-failed", message: `Could not delete the Metakocka order: ${res.error}` };
     deletedInMk = true;
     invalidateOrderCache(ref.mkId);
   }
@@ -472,10 +506,14 @@ export async function detachSalesOrder(
       ]
     : [];
   const sql = getSql();
-  await sql`
+  // Only the order this admin saw: another one may have unlocked the preorder meanwhile,
+  // and the customer's new submit may have linked the next order.
+  const [detached] = await sql`
     UPDATE preorder_submissions
     SET mk_sales_order_history = mk_sales_order_history || ${jsonParam(sql, history)},
         status = 'draft', mk_sales_order = NULL, mk_order = NULL, result_published_to_customer = false, published_hash = NULL, updated_at = ${new Date()}
-    WHERE id = ${doc._id}`;
+    WHERE id = ${doc._id} AND mk_sales_order->>'mkId' IS NOT DISTINCT FROM ${ref?.mkId ?? null}::text
+    RETURNING id`;
+  if (!detached) return { ok: false, status: 409, error: "changed", message: CHANGED_MEANWHILE };
   return { ok: true, deletedInMk };
 }
