@@ -49,6 +49,7 @@ import {
   CONFIG_SOURCE_LABELS,
   VAT_SOURCE_LABELS,
   computeConfirmedTotals,
+  mkOrderReads,
   submissionStage,
   type AllocationResult,
   type AllocationView,
@@ -303,7 +304,7 @@ export default function SubmissionClient({
 
   const stage = submission.stage ?? submissionStage(submission);
   const isLocked = submission.status === "submitted" || submission.status === "confirmed";
-  const mkState = submission.mkOrder?.state ?? (submission.mkSalesOrder ? ("legacy" as const) : null);
+  const mkState = mkOrderReads(submission);
   const hasOrder = !!submission.mkSalesOrder?.mkId && (mkState === "created" || mkState === "legacy");
   const published = !!submission.resultPublishedToCustomer && hasOrder;
   const allocation = data?.allocation ?? { state: "none" as const };
@@ -549,7 +550,7 @@ export default function SubmissionClient({
                   <div className="text-[11px] text-rose-700/80 dark:text-rose-300/80 break-words">{submission.mkOrder.lastError}</div>
                 </div>
               )}
-              {submission.status === "submitted" && (mkState === "failed" || (mkState === "pending" && !registering)) && (
+              {submission.status === "submitted" && mkState === "failed" && (
                 <Button size="sm" className="w-full" onClick={register} disabled={busy !== null}>
                   {busy === "register" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShoppingCart className="w-3.5 h-3.5" />} Register in Metakocka
                 </Button>

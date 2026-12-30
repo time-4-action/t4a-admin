@@ -41,7 +41,8 @@ type RouteParams = { params: Promise<{ id: string }> };
 // `?submission=<id>` opens one of them, `?new=1` a fresh one (their open draft if they
 // have one), neither = the open draft, else the latest. `preorders` lists them all.
 // `?form=<key>` comes from a page that is opened again and does not know whether its last
-// write arrived: the preorder that form wrote goes first.
+// write arrived: the preorder that form wrote goes first. `ofForm` says whether the
+// preorder in the answer was last written by that form.
 export async function GET(req: Request, { params }: RouteParams) {
   const { id } = await params;
   const qs = new URL(req.url).searchParams;
@@ -61,8 +62,8 @@ export async function GET(req: Request, { params }: RouteParams) {
   // save creates it).
   if (startNew) subDoc = subs.find((s) => s.status === "draft") ?? null;
   const form = qs.get("form");
-  const ofForm = form && !wanted ? subs.find((s) => s.formKey === form) : undefined;
-  subDoc = ofForm ?? subDoc;
+  if (form && !wanted) subDoc = subs.find((s) => s.formKey === form) ?? subDoc;
+  const ofForm = !!form && subDoc?.formKey === form;
 
   // Invite boundary: the partner must have UNLOCKED this campaign (access grant) or
   // already have a submission on it. Otherwise it's invisible to them — no market,
@@ -142,7 +143,7 @@ export async function GET(req: Request, { params }: RouteParams) {
   return NextResponse.json({
     campaign: toPortalCampaignView(effective),
     submission,
-    ofForm: !!ofForm,
+    ofForm,
     preorders,
     frozen,
     ...(allocation ? { allocation, orderMkId: subDoc?.mkSalesOrder?.mkId ?? null } : {}),

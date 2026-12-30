@@ -577,10 +577,19 @@ export type PortalPreorderRef = {
 // Metakocka calls of one attempt take at most two minutes), or Metakocka did not answer
 // and has had the time to store the order, so that the next lookup finds it.
 export const REGISTRATION_STALE_MS = 180_000;
+// The order is only sent within this time: sending it takes up to a minute, and it must be
+// over before the attempt counts as abandoned and another one may start.
+export const REGISTRATION_CREATE_MS = 100_000;
 
 export function isRegistrationStale(o: { state?: MkOrderState | null; lockedAt?: string | Date | null }): boolean {
   if (o.state !== "pending") return false;
   return !o.lockedAt || Date.now() - new Date(o.lockedAt).getTime() > REGISTRATION_STALE_MS;
+}
+
+/** The registration as one state for the admin: pending for too long is failed. */
+export function mkOrderReads(s: Pick<PreorderSubmission, "mkOrder" | "mkSalesOrder">): MkOrderState | "legacy" | null {
+  if (!s.mkOrder) return s.mkSalesOrder?.mkId ? "legacy" : null;
+  return isRegistrationStale(s.mkOrder) ? "failed" : s.mkOrder.state;
 }
 
 export function submissionStage(

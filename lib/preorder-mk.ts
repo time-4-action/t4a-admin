@@ -42,6 +42,7 @@ import {
   isRegistrationStale,
   snapshotQuantities,
   CUSTOMER_KIND_LABELS,
+  REGISTRATION_CREATE_MS,
   REGISTRATION_STALE_MS,
   VAT_SOURCE_LABELS,
   type AllocationResult,
@@ -164,6 +165,7 @@ function markFailed(id: string, error: string, buyerOrder: string) {
   return finishAttempt(id, { state: "failed", lastError: error.slice(0, 500), buyerOrder });
 }
 
+const TOO_SLOW = "The registration took too long, so no order was sent to Metakocka. Register it again.";
 const UNANSWERED = "Metakocka did not answer, so it may still be storing the order.";
 
 // No retry and no unlock for REGISTRATION_STALE_MS from now; both look the order up then.
@@ -323,6 +325,15 @@ async function register(submissionId: string, actor: SubmitActor, opts: Register
   if (!built.ok) {
     await markFailed(id, built.error, key);
     return { state: "failed", error: built.error };
+  }
+  // Nothing may reach Metakocka after someone else could take the lock (see
+  // REGISTRATION_CREATE_MS).
+  const lockAge = Date.now() - new Date(current.mkOrder?.lockedAt ?? now).getTime();
+  if (lockAge > REGISTRATION_CREATE_MS) {
+    // Too old to be surely ours: the next attempt settles it.
+    if (lockAge >= REGISTRATION_STALE_MS - 10_000) return { state: "pending", error: TOO_SLOW };
+    await markFailed(id, TOO_SLOW, key);
+    return { state: "failed", error: TOO_SLOW };
   }
   const res = await port.create(built.input);
   if (res.ok) {

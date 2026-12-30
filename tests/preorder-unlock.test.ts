@@ -21,8 +21,8 @@ import { saveOrSubmitPreorder } from "@/lib/preorder-submit";
 import { campaigns, type IPreorderCampaign } from "@/models/preorder-campaign";
 import { submissions, type IPreorderSubmission } from "@/models/preorder-submission";
 import { detachSalesOrder } from "@/lib/preorder-mk";
-import { toPortalSubmissionView } from "@/lib/preorder";
-import { buyerOrderKey } from "@/types/preorder";
+import { toPortalSubmissionView, toSubmissionSummary, toSubmissionView } from "@/lib/preorder";
+import { buyerOrderKey, mkOrderReads } from "@/types/preorder";
 
 const admin = { source: "admin" as const, email: "admin@example.com" };
 let mk: MkFake;
@@ -37,10 +37,10 @@ beforeEach(async () => {
   campaign = await create(campaigns, { title: c.title, season: c.season, currency: c.currency, status: "open", tabs: c.tabs, markets: [], customerRules: [], priceBooks: [], vatOverrides: [] });
 });
 
-const submit = () =>
+const submit = (now?: Date) =>
   saveOrSubmitPreorder({
     campaignDoc: campaign, partner: { mkId: "p1", name: "Shop", email: "shop@example.com", mk: mk.partnerById },
-    quantities: { s1: 2 }, terms: {}, action: "submit", actor: { source: "customer" }, port: mk, vat: vatConfig,
+    quantities: { s1: 2 }, terms: {}, action: "submit", actor: { source: "customer" }, port: mk, vat: vatConfig, now,
   });
 const saved = () => get(submissions, { partnerMkId: "p1" });
 
@@ -226,4 +226,40 @@ describe("Metakocka does not have the order", () => {
       else expect([mk.orders.size, doc.mkSalesOrder?.mkId]).toEqual([1, "mk1"]);
     }
   });
+});
+
+describe("everything before the create takes long", () => {
+  /** By the time Metakocka says that it has no order, the attempt is this old. */
+  const slowSubmit = (seconds: number) => submit(new Date(Date.now() - seconds * 1000));
+
+  it("the order is not sent any more, and can be registered again at once", async () => {
+    expect(await slowSubmit(110)).toMatchObject({ ok: true, register: { state: "failed" }, doc: { status: "submitted" } });
+    expect([mk.creates.length, mk.orders.size]).toEqual([0, 0]);
+    const doc = await saved();
+    expect(doc.mkOrder).toMatchObject({ state: "failed", lastError: expect.stringContaining("no order was sent") });
+    expect(await retry(doc._id)).toMatchObject({ status: 200, result: { state: "created" } });
+    expect(mk.creates).toHaveLength(1);
+  });
+
+  it("when someone else may have taken over, nothing is sent and nothing is written", async () => {
+    expect(await slowSubmit(200)).toMatchObject({ ok: true, register: { state: "pending" } });
+    expect(mk.creates).toHaveLength(0);
+    expect((await saved()).mkOrder).toMatchObject({ state: "pending", lastError: null });
+  });
+
+  it("within the time it is sent", async () => {
+    expect(await slowSubmit(80)).toMatchObject({ ok: true, register: { state: "created" } });
+  });
+});
+
+it("the admin sees one state: a registration without an answer reads as failed everywhere", async () => {
+  await submit();
+  const { _id } = await saved();
+  for (const [minutes, state, stage] of [[1, "pending", "registering"], [4, "failed", "registration-failed"]] as const) {
+    await patchRow(submissions, _id, () => ({ mkSalesOrder: null }));
+    await pendingSince(_id, minutes);
+    const doc = await saved();
+    expect(mkOrderReads(toSubmissionView(doc))).toBe(state);
+    expect(toSubmissionSummary(doc)).toMatchObject({ mkState: state, stage });
+  }
 });

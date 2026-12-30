@@ -17,6 +17,10 @@ import "server-only";
 // a submit that has already happened is answered as what it is, never done twice. Without
 // it, a campaign that allows several would get a second preorder and a second order.
 //
+// A page also says which state of the preorder it knows (`known`). A draft that another
+// page wrote since then, or that was submitted and unlocked since then, is not overwritten
+// or submitted from the old entries: 409 `outdated`, and the customer chooses.
+//
 // Race safety without optimistic concurrency: every write is ONE atomic statement that
 // only touches a row whose status is `draft`. A new preorder is an upsert into the
 // unique (campaign_id, partner_mk_id, seq) slot: when another tab submitted that slot
@@ -60,6 +64,9 @@ export type SubmitInput = {
   submissionId?: string | null;
   // Made by the browser, one per fill form (see the header comment).
   formKey?: string | null;
+  // The preorder as the page last read it; null = it knows of none. Absent = not checked
+  // (an admin filling in, a page from before this existed).
+  known?: KnownState | null;
   // Tests inject a fake Metakocka port.
   port?: MkOrderPort;
   now?: Date;
@@ -67,7 +74,9 @@ export type SubmitInput = {
   vat?: VatConfig;
 };
 
-export type SubmitError = "unconfirmed" | "locked" | "campaign-not-open" | "min-order" | "invalid" | "vat-missing" | "unpriced";
+export type KnownState = { updatedAt: Date | null; submittedAt: Date | null };
+
+export type SubmitError = "unconfirmed" | "locked" | "outdated" | "campaign-not-open" | "min-order" | "invalid" | "vat-missing" | "unpriced";
 
 export type SubmitResult =
   | { ok: true; doc: IPreorderSubmission; dropped: string[]; register: RegisterResult | null }
@@ -75,23 +84,30 @@ export type SubmitResult =
 
 // Write a draft (save) or turn it into a submitted preorder. `slot` names the row: an
 // existing draft by id, or the partner's place in the campaign for a new one. Null when
-// that row is not a draft (any more) — nothing was written then.
+// that row is not a draft (any more), or not the one the page knows — nothing was written
+// then. What this form wrote itself is never news to it: its answer may have been lost.
 type Slot = { id: string } | { campaignId: string; partnerMkId: string; seq: number };
 
-async function writeDraft(slot: Slot, set: Partial<IPreorderSubmission>, submitAt: Date | null): Promise<IPreorderSubmission | null> {
+async function writeDraft(slot: Slot, set: Partial<IPreorderSubmission>, submitAt: Date | null, known: KnownState | null | undefined): Promise<IPreorderSubmission | null> {
   return transactOnce(async (tx) => {
+    const writable = tx`preorder_submissions.status = 'draft' ${
+      known === undefined
+        ? tx``
+        : tx`AND preorder_submissions.submitted_at IS NOT DISTINCT FROM ${known?.submittedAt ?? null}::timestamptz
+             AND (preorder_submissions.form_key = ${set.formKey ?? null}::text OR preorder_submissions.updated_at = ${known?.updatedAt ?? null}::timestamptz)`
+    }`;
     const now = new Date();
     const values = { ...submissions.columns(tx, submissions.cast(set)), updatedAt: now };
     const revision = tx`submit_revision = preorder_submissions.submit_revision + ${submitAt ? 1 : 0}`;
     const [row] =
       "id" in slot
-        ? await tx`UPDATE preorder_submissions SET ${tx(values)}, ${revision} WHERE id = ${slot.id} AND status = 'draft' RETURNING *`
+        ? await tx`UPDATE preorder_submissions SET ${tx(values)}, ${revision} WHERE id = ${slot.id} AND ${writable} RETURNING *`
         : await tx`
             INSERT INTO preorder_submissions ${tx(
               submissions.newRow(tx, { ...slot, ...set, ...(submitAt ? { submitRevision: 1, firstSubmittedAt: submitAt } : {}) }, { now }),
             )}
             ON CONFLICT (campaign_id, partner_mk_id, seq) DO UPDATE SET ${tx(values)}, ${revision}
-              WHERE preorder_submissions.status = 'draft'
+              WHERE ${writable}
             RETURNING *`;
     if (!row) return null;
     const doc = submissions.fromRow(row);
@@ -278,7 +294,7 @@ export async function saveOrSubmitPreorder(input: SubmitInput): Promise<SubmitRe
   }
   let doc: IPreorderSubmission | null;
   try {
-    doc = await writeDraft(slot, set, submit ? now : null).catch((err) => {
+    doc = await writeDraft(slot, set, submit ? now : null, input.known).catch((err) => {
       // The same form wrote another row at this moment.
       if ((err as { constraint_name?: string }).constraint_name === "preorder_submissions_form_key_idx") return null;
       throw err;
@@ -293,10 +309,12 @@ export async function saveOrSubmitPreorder(input: SubmitInput): Promise<SubmitRe
       message: `We could not confirm that your preorder was ${submit ? "submitted" : "saved"}. Your entries are kept. Try again: it will not be ${submit ? "submitted" : "saved"} twice.`,
     };
   }
-  // No draft there: it was submitted meanwhile.
+  // Nothing written: it was submitted meanwhile, or changed by another page.
   if (!doc) {
     const all = await partnerSubmissions(campaignId, partner.mkId);
-    return notADraft(ofThisForm(all) ?? all.find((s) => ("id" in slot ? s._id === slot.id : s.seq === slot.seq)) ?? null);
+    const other = ofThisForm(all) ?? all.find((s) => ("id" in slot ? s._id === slot.id : s.seq === slot.seq)) ?? null;
+    if (input.known === undefined || other?.status !== "draft") return notADraft(other);
+    return { ok: false, status: 409, error: "outdated", message: "This preorder was changed somewhere else meanwhile. Reload the page to see it.", doc: other };
   }
   if (submit && !doc.firstSubmittedAt) doc.firstSubmittedAt = now;
 
