@@ -41,7 +41,7 @@ function submitActor(a: AgentActor): SubmitActor {
 //     after all (linked now, unlock again), 502 when it does not answer.
 //   • dismiss-unlock-request — 409 when there is no open request.
 // → 200 with the submission in the shape of GET /api/agent/preorders/submissions/:id.
-export const POST = agentWriteRoute<Ctx>(async (w, { params }) => {
+export const POST = agentWriteRoute<Ctx>("PATCH /api/admin/preorder/submissions/[id]", async (w, { params }) => {
   const { id } = await params;
   w.target = id;
   const { action, note, reprice } = w.body;

@@ -1,10 +1,12 @@
+import { actingHeaders } from "@/lib/acting-token";
+import { auth0 } from "@/lib/auth";
 import { getMgmtClient } from "@/lib/mgmt";
 import { listAllRolesNow } from "@/lib/auth0-mgmt";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
 import { isDevRole } from "@/lib/ai-role";
 import { isSuperAdmin, isPrivilegedRoleName } from "@/lib/access";
 import { getCurrentUserId } from "@/lib/current-user";
-import { refuse, requireSection } from "@/lib/route-guard";
+import { auth0Failure, refuse, requireSection } from "@/lib/route-guard";
 import { keepSuperAdmin } from "@/lib/super-admins";
 import { NextRequest, NextResponse } from "next/server";
 
@@ -80,13 +82,21 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     );
   }
 
-  const save = async (signal?: AbortSignal) => {
-    if (safeAssign.length) await mgmt.users.roles.assign(userId, { roles: safeAssign }, { abortSignal: signal });
-    if (safeRemove.length) await mgmt.users.roles.delete(userId, { roles: safeRemove }, { abortSignal: signal });
-    return null;
-  };
-  const refused = safeRemove.some((rid) => adminRoleIds.has(rid)) ? await keepSuperAdmin(userId, save) : await save();
-  if (refused) return refused;
-  if (safeAssign.length || safeRemove.length) invalidateAuth0Cache();
+  if (safeAssign.length || safeRemove.length) {
+    const save = async (abortSignal?: AbortSignal) => {
+      const headers = await actingHeaders(auth0);
+      if (safeAssign.length) await mgmt.users.roles.assign(userId, { roles: safeAssign }, { headers, abortSignal });
+      if (safeRemove.length) await mgmt.users.roles.delete(userId, { roles: safeRemove }, { headers, abortSignal });
+      return null;
+    };
+    try {
+      const refused = safeRemove.some((rid) => adminRoleIds.has(rid)) ? await keepSuperAdmin(userId, save) : await save();
+      if (refused) return refused;
+    } catch (err) {
+      return auth0Failure(err, "Failed to save");
+    } finally {
+      invalidateAuth0Cache();
+    }
+  }
   return NextResponse.json({ ok: true });
 }

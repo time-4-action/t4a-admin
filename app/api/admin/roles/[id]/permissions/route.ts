@@ -1,5 +1,7 @@
+import { actingHeaders } from "@/lib/acting-token";
+import { auth0 } from "@/lib/auth";
 import { getMgmtClient } from "@/lib/mgmt";
-import { refuse, requireSection, roleChangeRefused } from "@/lib/route-guard";
+import { auth0Failure, refuse, requireSection, roleChangeRefused } from "@/lib/route-guard";
 import { NextRequest, NextResponse } from "next/server";
 
 type Params = { params: Promise<{ id: string }> };
@@ -36,10 +38,10 @@ export async function POST(req: NextRequest, { params }: Params) {
     const role = await mgmt.roles.get(decodeURIComponent(id));
     const refused = roleChangeRefused(caller, (role as any).name ?? "");
     if (refused) return refuse(refused);
-    await (mgmt.roles.permissions as any).add(decodeURIComponent(id), { permissions });
+    await (mgmt.roles.permissions as any).add(decodeURIComponent(id), { permissions }, { headers: await actingHeaders(auth0) });
     return NextResponse.json({ ok: true });
   } catch (err: any) {
-    return NextResponse.json({ error: err?.message ?? "Failed to add permissions" }, { status: err?.statusCode ?? 500 });
+    return auth0Failure(err, "Failed to add permissions");
   }
 }
 
@@ -56,9 +58,9 @@ export async function DELETE(req: NextRequest, { params }: Params) {
     const role = await mgmt.roles.get(decodeURIComponent(id));
     const refused = roleChangeRefused(caller, (role as any).name ?? "");
     if (refused) return refuse(refused);
-    await (mgmt.roles.permissions as any).delete(decodeURIComponent(id), { permissions });
+    await (mgmt.roles.permissions as any).delete(decodeURIComponent(id), { permissions }, { headers: await actingHeaders(auth0) });
     return NextResponse.json({ ok: true });
   } catch (err: any) {
-    return NextResponse.json({ error: err?.message ?? "Failed to remove permissions" }, { status: err?.statusCode ?? 500 });
+    return auth0Failure(err, "Failed to remove permissions");
   }
 }

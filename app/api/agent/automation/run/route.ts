@@ -10,7 +10,7 @@ export const dynamic = "force-dynamic";
 // `dryRun` previews without writing (customers + pricelists only, as in the UI).
 // → mk-automation's JSON with its status: 202 started; 409 already running;
 //   502 when the service fails or is unreachable / not configured.
-export const POST = agentWriteRoute(async (w) => {
+export const POST = agentWriteRoute("POST /api/automation/[type]/run", async (w) => {
   const { type, dryRun } = w.body;
   const details: string[] = [];
   if (!isMkRunType(type)) details.push(`type must be one of ${Object.keys(MK_RUN_PATHS).join(", ")}`);

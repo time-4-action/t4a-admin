@@ -229,15 +229,15 @@ export const BRIDGE_ROUTES: BridgeRoute[] = [
     PATCH: "Give and take roles: { assign?: [roleId], remove?: [roleId] }. Needs the Access section;\nadmin roles, and giving oneself a role, need a super admin.",
   } },
   { pattern: "/api/admin/users/[id]", mod: r42 as unknown as BridgeRoute["mod"], header: "", methods: {
-    PATCH: "Change a user: { name?, email?, picture? }, and for a super admin also { password?,\nblocked? }. The email of someone with an admin role is a super admin's to change.",
+    PATCH: "Change a user: { name?, email?, picture? }, and for a super admin also { password?,\nblocked? }. A blocked person can't log in and keeps everything; nobody blocks themselves,\nand nobody is emailed. The email of someone with an admin role is a super admin's to change,\none's own is somebody else's: with our own login service a new address ends every login.",
     DELETE: "Delete a user, with { purge: true } their AI usage, limit and conversations too.\nSomeone with an admin role can only be deleted by a super admin, nobody can delete themselves,\nand the last super admin stays.",
   } },
   { pattern: "/api/admin/users/[id]/send-password-reset", mod: r43 as unknown as BridgeRoute["mod"], header: "", methods: {
-    POST: "Auth0 emails the user a link to set a new password, always to the address on record.",
+    POST: "The login emails the user a link to set a new password, always to the address on record.",
   } },
   { pattern: "/api/admin/users", mod: r44 as unknown as BridgeRoute["mod"], header: "", methods: {
-    GET: "The user list. The Users section gets everything; Assign Access only who the people are\nand which roles they hold.",
-    POST: "Create a user: { name, username, email, password }.",
+    GET: "The user list. The Users section gets everything; Assign Access only who the people are\nand which roles they hold. `blocked` is there for a super admin, for everyone they may block.",
+    POST: "Create a user: { name, username, email, password }. Nobody is emailed:\nthat takes a POST to /api/admin/users/[id]/send-password-reset afterwards.",
   } },
   { pattern: "/api/automation/[type]/run", mod: r45 as unknown as BridgeRoute["mod"], header: "", methods: {
     POST: "POST — trigger a sync now. The service responds 202 (started) or 409 (already running).\n`?dryRun=true` is forwarded to the service (customer + pricelist syncs) to preview\nwithout writing.",

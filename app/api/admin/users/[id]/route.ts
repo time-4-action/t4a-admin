@@ -1,4 +1,6 @@
 import { assertChatPurgeable, CHAT_UNAVAILABLE, ChatUnavailable, purgeChatUser } from "@/lib/chat-db";
+import { actingHeaders } from "@/lib/acting-token";
+import { auth0 } from "@/lib/auth";
 import { getMgmtClient } from "@/lib/mgmt";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
 import { isSuperAdmin } from "@/lib/access";
@@ -32,7 +34,9 @@ async function getMgmtToken(): Promise<string> {
 }
 
 // Change a user: { name?, email?, picture? }, and for a super admin also { password?,
-// blocked? }. The email of someone with an admin role is a super admin's to change.
+// blocked? }. A blocked person can't log in and keeps everything; nobody blocks themselves,
+// and nobody is emailed. The email of someone with an admin role is a super admin's to change,
+// one's own is somebody else's: with our own login service a new address ends every login.
 export async function PATCH(req: NextRequest) {
   const caller = await requireSection("general");
   if (caller instanceof NextResponse) return caller;
@@ -43,21 +47,22 @@ export async function PATCH(req: NextRequest) {
   if (!parsed.ok) return refuse(parsed.error, 400);
   const payload = parsed.fields;
 
-  if (!isSuperAdmin(caller)) {
-    if ("password" in payload || "blocked" in payload) {
-      return refuse("Only a super admin can set a password or block a user.");
-    }
-    if ("email" in payload) {
-      try {
-        // The edit form always sends the address: an unchanged one is no change.
-        const current = (await getMgmtClient().users.get(userId)) as { email?: string };
-        if (current.email === payload.email) delete payload.email;
-        else if (await isAdminUser(userId)) return refuse("Only a super admin can change the email of someone with an admin role.");
-      } catch (err) {
-        return auth0Failure(err, "Failed to update");
-      }
+  const self = userId === (await getCurrentUserId());
+  if (!isSuperAdmin(caller) && ("password" in payload || "blocked" in payload)) {
+    return refuse("Only a super admin can set a password or block a user.");
+  }
+  if ("email" in payload && (self || !isSuperAdmin(caller))) {
+    try {
+      // The edit form always sends the address: an unchanged one is no change.
+      const current = (await getMgmtClient().users.get(userId)) as { email?: string };
+      if (current.email === payload.email) delete payload.email;
+      else if (self) return refuse("You can't change your own email. Another super admin has to do it.");
+      else if (await isAdminUser(userId)) return refuse("Only a super admin can change the email of someone with an admin role.");
+    } catch (err) {
+      return auth0Failure(err, "Failed to update");
     }
   }
+  if (payload.blocked === true && self) return refuse("You can't block yourself.", 400);
   if (Object.keys(payload).length === 0) return NextResponse.json({ ok: true });
 
   if (payload.blocked !== true) return save(userId, payload);
@@ -73,14 +78,13 @@ async function save(userId: string, payload: object, signal?: AbortSignal): Prom
   const token = await getMgmtToken();
   const res = await fetch(`${domain}/api/v2/users/${encodeURIComponent(userId)}`, {
     method: "PATCH",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...(await actingHeaders(auth0)) },
     body: JSON.stringify(payload),
     signal,
   });
 
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    return NextResponse.json({ error: err.message ?? "Failed to update" }, { status: res.status });
+    return auth0Failure({ statusCode: res.status, body: await res.json().catch(() => ({})) }, "Failed to update");
   }
   invalidateAuth0Cache();
   return NextResponse.json({ ok: true });
@@ -119,8 +123,8 @@ export async function DELETE(req: NextRequest) {
   }
 
   try {
-    const refused = await keepSuperAdmin(userId, async (signal) => {
-      await getMgmtClient().users.delete(userId, { abortSignal: signal });
+    const refused = await keepSuperAdmin(userId, async (abortSignal) => {
+      await getMgmtClient().users.delete(userId, { headers: await actingHeaders(auth0), abortSignal });
       return null;
     });
     if (refused) return refused;

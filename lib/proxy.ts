@@ -7,6 +7,7 @@ import {
   isPortalPath,
   isAgentApiPath,
 } from "@/lib/access";
+import { loginStop } from "@/lib/login-check";
 import { NextResponse, type NextRequest } from "next/server";
 import { IMPERSONATION_COOKIE, decodeImpersonation, effectiveRoles } from "@/lib/portal-impersonation-codec";
 
@@ -43,10 +44,19 @@ export async function proxy(req: NextRequest) {
       landing.searchParams.set("returnTo", pathname + req.nextUrl.search);
       return Response.redirect(landing);
     }
+    // A page's request gets an answer it can read. A link to a file opens the login.
+    if (pathname.startsWith("/api/") && req.headers.get("sec-fetch-mode") !== "navigate") {
+      return NextResponse.json({ error: "Log in again." }, { status: 401 });
+    }
     const loginUrl = new URL("/auth/login", req.nextUrl.origin);
     loginUrl.searchParams.set("returnTo", pathname);
     return Response.redirect(loginUrl);
   }
+
+  // The session keeps the email and roles from the login. After a block, a new password,
+  // another email or other roles the person logs in again.
+  const stop = await loginStop(req, session.tokenSet?.idToken);
+  if (stop) return stop;
 
   // Decode roles from the ID token directly (custom claims are in the JWT
   // payload but not forwarded through the userinfo endpoint).

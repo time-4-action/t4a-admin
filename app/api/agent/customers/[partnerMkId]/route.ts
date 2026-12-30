@@ -13,7 +13,7 @@ type Ctx = { params: Promise<{ partnerMkId: string }> };
 // picker). It wins over the country read from Metakocka for markets / VAT. The UI
 // stores no acting user for this field, so the actor is in the audit log line.
 // → 200 { customer } (the directory record) | 404 not in the directory.
-export const POST = agentWriteRoute<Ctx>(async (w, { params }) => {
+export const POST = agentWriteRoute<Ctx>("PATCH /api/admin/preorder/customers/[partnerMkId]", async (w, { params }) => {
   const partnerMkId = decodeURIComponent((await params).partnerMkId);
   w.target = partnerMkId;
   if (!("countryIso" in w.body)) return agentError("invalid request", 400, ["countryIso is required (ISO-3166 alpha-2, or null to clear)"]);

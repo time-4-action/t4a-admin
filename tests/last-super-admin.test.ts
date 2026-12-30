@@ -83,7 +83,7 @@ const WAYS: [string, string, string, object][] = [
 const superAdmins = () => [...h.held.get("r-admin")!].filter((id) => !h.users.get(id)?.blocked);
 
 beforeAll(() => {
-  Object.assign(process.env, { AUTH0_DOMAIN: "tenant.eu.auth0.com", AUTH0_ISSUER_BASE_URL: "https://tenant.eu.auth0.com", AUTH0_SECRET: "test", AGENT_WRITE_TOKEN: "w".repeat(64) });
+  Object.assign(process.env, { AUTH0_ISSUER_BASE_URL: "https://tenant.eu.auth0.com", AUTH0_SECRET: "test", AGENT_WRITE_TOKEN: "w".repeat(64) });
   vi.spyOn(console, "info").mockImplementation(() => {});
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
     await new Promise((r) => setTimeout(r, 5));
@@ -111,7 +111,12 @@ beforeEach(() => {
   h.held = new Map([["r-admin", new Set(["auth0|ana", "auth0|bor"])]]);
 });
 
-describe.each([["the page", page], ["the agent", agent]] as [string, Call][])("through %s", (_name, call) => {
+describe.each([
+  ["the page", "tenant.eu.auth0.com", page], ["the agent", "tenant.eu.auth0.com", agent],
+  ["the page", "login.example.com", page], ["the agent", "login.example.com", agent],
+] as [string, string, Call][])("through %s, %s", (_name, login, call) => {
+  beforeAll(() => void (process.env.AUTH0_DOMAIN = login));
+
   it("nobody deletes their own account", async () => {
     expect(await call("auth0|ana", "DELETE", user("ana"))).toEqual({ status: 400, body: { error: "You can't delete your own account." } });
     expect(h.users.size).toBe(3);

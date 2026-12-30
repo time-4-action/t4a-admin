@@ -11,9 +11,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import {
   DollarSign, Euro, MessageSquare, Gauge, Bot, ShieldCheck, ShieldAlert,
   Check, AlertTriangle, RotateCcw, Trash2, Pencil, Lock, UserCog, Loader2,
-  ExternalLink, Eye,
+  ExternalLink, Eye, Ban,
 } from "lucide-react";
 import { ViewAsUserButton } from "@/components/view-as-customer-button";
+import { DeleteUserInfo } from "@/components/delete-user-info";
+import { EmailChangeNote } from "@/components/email-change-note";
 import { cn } from "@/lib/utils";
 import { Skeleton, SkeletonLine, stagger } from "@/components/ui/skeleton";
 import {
@@ -439,6 +441,9 @@ export function UserDetailSidebar({
   currentRoles,
   canViewAs = false,
   canAssign = false,
+  blocked,
+  endsLogins = false,
+  askBlock = false,
   isSelf = false,
 }: {
   user: { id: string; name: string; email: string; picture?: string; limit: LimitDoc };
@@ -448,7 +453,13 @@ export function UserDetailSidebar({
   canViewAs?: boolean;
   // Holders of the Access section: shows the "Access" card.
   canAssign?: boolean;
-  // Nobody deletes their own account (the API refuses it too).
+  // Undefined: the viewer may not block this user.
+  blocked?: boolean;
+  // Our own login service: a block or a new email also ends the logins of now. Auth0 only acts at the next one.
+  endsLogins?: boolean;
+  // Opened to block (from the delete dialog of the list): show the confirmation.
+  askBlock?: boolean;
+  // Nobody deletes their own account or changes their own email (the API refuses it too).
   isSelf?: boolean;
 }) {
   const router = useRouter();
@@ -585,6 +596,30 @@ export function UserDetailSidebar({
     router.refresh();
   }
 
+  // ── Block ─────────────────────────────────────────────────────────────────
+  const [blockAsked, setBlockAsked] = useState(askBlock);
+  const [blockSaving, setBlockSaving] = useState(false);
+  const [blockError, setBlockError] = useState("");
+
+  async function saveBlocked() {
+    setBlockSaving(true);
+    setBlockError("");
+    const res = await fetch(`/api/admin/users/${encodeURIComponent(user.id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ blocked: !blocked }),
+    });
+    setBlockSaving(false);
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      setBlockError(data.error ?? "Not saved. Try again.");
+      return;
+    }
+    setBlockAsked(false);
+    router.replace(`/users/${encodeURIComponent(user.id)}`);
+    router.refresh();
+  }
+
   // ── Delete ────────────────────────────────────────────────────────────────
   const [deleteExpanded, setDeleteExpanded] = useState(false);
   const [purge, setPurge] = useState(false);
@@ -620,7 +655,8 @@ export function UserDetailSidebar({
           </div>
           <div className="space-y-1.5">
             <label className="text-[11px] font-medium text-muted-foreground">Email</label>
-            <Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} className="h-8 text-[13px]" />
+            <Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} disabled={isSelf} className="h-8 text-[13px]" />
+            <EmailChangeNote isSelf={isSelf} endsLogins={endsLogins} />
           </div>
           <div className="space-y-1.5">
             <label className="text-[11px] font-medium text-muted-foreground">Avatar URL</label>
@@ -792,6 +828,47 @@ export function UserDetailSidebar({
         </SidebarCard>
       )}
 
+      {/* ── Block (super-admin) ──────────────────────────────────────────── */}
+      {blocked !== undefined && (
+        <SidebarCard icon={Ban} title="Login">
+          <div className="space-y-3 text-[12px] leading-relaxed">
+            {!blockAsked ? (
+              <>
+                <p className="text-muted-foreground">
+                  {blocked ? "This user is blocked and can\u2019t log in. Nothing was deleted." : "This user can log in."}
+                </p>
+                <Button variant="outline" size="sm" className="h-8 text-xs w-full gap-1.5" onClick={() => setBlockAsked(true)}>
+                  <Ban className="w-3.5 h-3.5" />
+                  {blocked ? "Unblock" : "Block"}
+                </Button>
+              </>
+            ) : (
+              <>
+                <p>
+                  <span className="font-semibold">{blocked ? "Unblock" : "Block"} {user.name}?</span>{" "}
+                  {blocked
+                    ? "They can log in again, with the same password and the same access."
+                    : endsLogins
+                      ? "They are logged out of every app within about a minute and can\u2019t log in until you unblock them. Their access and data stay."
+                      : "They can\u2019t log in until you unblock them. Where they are logged in now, they stay in until the next login. Their access and data stay."}{" "}
+                  No email is sent.
+                </p>
+                {blockError && <p role="alert" className="text-[11px] text-destructive">{blockError}</p>}
+                <div className="flex gap-2">
+                  <Button variant="ghost" size="sm" className="h-8 text-xs flex-1" onClick={() => { setBlockAsked(false); setBlockError(""); }}>
+                    Cancel
+                  </Button>
+                  <Button size="sm" className="h-8 text-xs flex-1" onClick={saveBlocked} disabled={blockSaving}>
+                    {blockSaving && <Loader2 className="w-3 h-3 animate-spin mr-1" />}
+                    {blocked ? "Unblock user" : "Block user"}
+                  </Button>
+                </div>
+              </>
+            )}
+          </div>
+        </SidebarCard>
+      )}
+
       {/* ── Danger Zone ──────────────────────────────────────────────────── */}
       {!isSelf && <SidebarCard icon={Lock} title="Danger Zone">
         {!deleteExpanded ? (
@@ -804,11 +881,11 @@ export function UserDetailSidebar({
           </button>
         ) : (
           <div className="rounded-xl border border-destructive/25 bg-destructive/5 p-3.5 space-y-3">
-            <p className="text-[12px] text-foreground leading-relaxed">
-              Permanently delete{" "}
-              <span className="font-semibold text-destructive">{user.name}</span>?
-              This cannot be undone.
-            </p>
+            <DeleteUserInfo
+              name={user.name}
+              blocked={blocked}
+              onBlock={() => { setDeleteExpanded(false); setBlockAsked(true); }}
+            />
             <label className="flex items-start gap-2 cursor-pointer select-none">
               <input
                 type="checkbox"
@@ -817,7 +894,7 @@ export function UserDetailSidebar({
                 className="mt-0.5 rounded border-border"
               />
               <span className="text-[11px] text-muted-foreground leading-relaxed">
-                Also purge all usage data &amp; conversation history
+                Also delete their AI conversations and usage figures
               </span>
             </label>
             {deleteError && <p className="text-[11px] text-destructive">{deleteError}</p>}
@@ -838,7 +915,7 @@ export function UserDetailSidebar({
                 disabled={deleting}
               >
                 {deleting && <Loader2 className="w-3 h-3 animate-spin mr-1" />}
-                {deleting ? "Deleting…" : "Delete user"}
+                {deleting ? "Deleting…" : "Delete for good"}
               </Button>
             </div>
           </div>

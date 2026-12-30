@@ -16,7 +16,7 @@ type Ctx = { params: Promise<{ id: string }> };
 // Volume-discount ladders and commercial terms on one layer (lib/agent-preorder-terms.ts).
 // → 200 { campaign, tabs, markets, customerRules, pricelistRefreshed } (as GET
 // /api/agent/preorders/campaigns/:id, plus the price list read for the first time, if any).
-export const POST = agentWriteRoute<Ctx>(async (w, { params }) => {
+export const POST = agentWriteRoute<Ctx>("PATCH /api/admin/preorder/campaigns/[id]", async (w, { params }) => {
   const { id } = await params;
   w.target = id;
   const parsed = parseTerms(w.body);

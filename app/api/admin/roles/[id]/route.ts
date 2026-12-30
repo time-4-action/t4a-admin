@@ -1,8 +1,10 @@
+import { actingHeaders } from "@/lib/acting-token";
+import { auth0 } from "@/lib/auth";
 import { getMgmtClient } from "@/lib/mgmt";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
 import { isDevRole } from "@/lib/ai-role";
 import { isSuperAdmin } from "@/lib/access";
-import { refuse, requireSection, roleChangeRefused } from "@/lib/route-guard";
+import { auth0Failure, refuse, requireSection, roleChangeRefused } from "@/lib/route-guard";
 import { NextRequest, NextResponse } from "next/server";
 
 export async function DELETE(_: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -19,13 +21,12 @@ export async function DELETE(_: NextRequest, { params }: { params: Promise<{ id:
     const refused = roleChangeRefused(caller, (role as any).name ?? "");
     if (refused) return refuse(refused);
     if (isSuperAdmin([(role as any).name])) return refuse("The super admin role can't be deleted.", 400);
-    await mgmt.roles.delete(roleId);
+    await mgmt.roles.delete(roleId, { headers: await actingHeaders(auth0) });
     invalidateAuth0Cache();
     return NextResponse.json({ ok: true });
   } catch (err: any) {
     console.error("[DELETE /api/admin/roles]", err);
-    const status = err?.statusCode ?? 500;
-    return NextResponse.json({ error: err?.body?.message ?? err?.message ?? "Failed to delete role" }, { status });
+    return auth0Failure(err, "Failed to delete role");
   }
 }
 
@@ -49,12 +50,11 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     const refused = roleChangeRefused(caller, (role as any).name ?? "") ?? (name ? roleChangeRefused(caller, name) : null);
     if (refused) return refuse(refused);
     if (name && isSuperAdmin([(role as any).name]) && !isSuperAdmin([name])) return refuse("The super admin role can't be renamed.", 400);
-    const data = await mgmt.roles.update(roleId, { name, description });
+    const data = await mgmt.roles.update(roleId, { name, description }, { headers: await actingHeaders(auth0) });
     invalidateAuth0Cache();
     return NextResponse.json({ id: (data as any).id, name: (data as any).name, description: (data as any).description ?? "" });
   } catch (err: any) {
     console.error("[PATCH /api/admin/roles]", err);
-    const status = err?.statusCode ?? 500;
-    return NextResponse.json({ error: err?.body?.message ?? err?.message ?? "Failed to update role" }, { status });
+    return auth0Failure(err, "Failed to update role");
   }
 }

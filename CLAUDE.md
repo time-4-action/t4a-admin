@@ -62,14 +62,34 @@ tab title and the xlsx exports. It is not env-configurable (the old
 All routes except `/forbidden` and `/unauthorized` are protected by `middleware.ts`, which delegates to `lib/proxy.ts`. The middleware:
 1. Runs the Auth0 SDK middleware for session management.
 2. Verifies the user has the `"admin"` role by decoding the Auth0 ID token JWT directly (custom claims under `https://time-4-action.com/roles`). The Auth0 `userinfo` endpoint does not forward custom claims, so the raw JWT payload must be parsed manually.
-3. Redirects unauthenticated users to `/auth/login`.
+3. Redirects unauthenticated users to `/auth/login`. A page's request to `/api/*` gets a 401 with JSON instead; an opened link (`sec-fetch-mode: navigate`) still goes to the login.
 4. **Non-admins are routed to the B2B customer portal, not `/forbidden`.** `/portal/*` (and `/api/portal/*`) are open to any authenticated user — a customer holds no role; their identity is the session email, matched to a Metakocka partner inside the portal (see the B2B Customer Portal module). A logged-in non-admin who hits any admin route is redirected to `/portal`. Admins who lack a specific section's role still get `/forbidden`. Portal paths are recognized by `isPortalPath()` in `lib/access.ts` and are intentionally absent from `ACCESS_RULES`.
 5. **Everything else needs a rule in `ACCESS_RULES`** (`lib/access.ts`): path, sections and, where they differ, methods. The same list gates the agent bridge. A path without a rule is refused (an API with a JSON 403, a page with `/forbidden`), and `tests/access-rules.test.ts` fails until a new page or route has one. The user and role routes (`/api/admin/users/*`, `/api/admin/roles/*`) also check for themselves (`lib/route-guard.ts`): role assignment needs `access-admin`; anything touching an admin role, and the email, password, blocked state or deletion of someone who holds one, needs `admin`; nobody can give themselves a role.
+
+**The login check** (`lib/login-check.ts`, called in `lib/proxy.ts` right after the session is read). The session cookie
+keeps the email and roles from the login, so with our own login service the middleware asks it once a minute per login
+whether they still hold: no → back to the login (an API gets 401), no answer and none in the last 10 minutes → 503,
+never a redirect. One lost answer is asked again at once, before anyone is refused. With an `AUTH0_DOMAIN` ending in `.auth0.com` it does nothing. The middleware runs on Edge: only web
+standards in that file.
+
+**Changes to an admin or an admin role** carry the super admin's own login (`actingHeaders(auth0)` from
+`lib/acting-token.ts`, the header `X-Acting-Token`); the login service refuses them without it. Add it to every new
+route that changes a user, a role or a role's permissions. Only in route handlers: it may renew the login, which writes
+the session cookie. With Auth0 it does nothing.
 
 Auth0 session client: `lib/auth.ts` (singleton `auth0`).  
 Auth0 Management API client: `lib/mgmt.ts` (singleton `ManagementClient`, lazy-initialized).
 
-> **Note:** Auth0's `users.create` requires a `username` field for Username-Password-Authentication connections. Omitting it causes a 400 "Missing required property: username" error.
+Creating a user emails nobody (`verify_email: false`). The New User page has a tick box for that; it calls
+`send-password-reset` after the user exists. Never send a mail from the create route.
+
+**Blocking** (`PATCH /api/admin/users/[id]` with `{ blocked }`) is a super admin's, never for oneself. The list and the
+user page get `blocked` only for people the viewer may block. With our own login service the block ends the logins of
+now, with Auth0 it only refuses the next one: the user page says which. Deleting offers it first
+(`components/delete-user-info.tsx`). Nobody changes their own email: with our own login service a new address ends every
+login of the person until they confirm it with a code (`components/email-change-note.tsx`).
+
+> **Note:** Auth0's `users.create` requires a `username` field for Username-Password-Authentication connections. Omitting it causes a 400 "Missing required property: username" error. Our own login service has no usernames, so the New User form asks for one only with Auth0.
 
 ### Data Sources
 
@@ -1200,7 +1220,7 @@ without them the route answers 503.
 
 | Route | Methods | Notes |
 |---|---|---|
-| `/users` | GET, POST | List all non-dev users with usage+limit; create a new user (requires `name`, `username`, `email`, `password`) |
+| `/users` | GET, POST | List all non-dev users with usage+limit; create a new user (requires `email` and `password`, with Auth0 also `username`) |
 | `/users/[id]` | GET, PATCH, DELETE | Single user detail, update, delete. Whatever takes a super admin away (delete, block, role) goes through `keepSuperAdmin` (`lib/super-admins.ts`): the last one stays |
 | `/users/[id]/roles` | GET, PATCH | Get or update roles assigned to a user (PATCH accepts `{ assign: string[], remove: string[] }`) |
 | `/users/[id]/limit` | GET, POST, DELETE | Manage per-user spending limits |
@@ -1223,7 +1243,9 @@ lists). Tokens are compared in constant time (`lib/agent-api.ts`):
 - **GET** (`agentRoute()`): `Authorization: Bearer $AGENT_READ_TOKEN` **or**
   `$AGENT_WRITE_TOKEN`; neither configured → 503, missing / wrong → 401.
 - **POST** (`agentWriteRoute()`): **only** `$AGENT_WRITE_TOKEN` (the read token →
-  401); unset → 503.
+  401); unset → 503. Its first argument names the admin page's own route for the same
+  change: the actor must have an account that isn't blocked and the role that route
+  needs (`agentPerson`, `lib/agent-identity.ts`, the bridge's check), else 403.
 
 Every response is `Cache-Control: no-store`.
 
@@ -1299,7 +1321,8 @@ Required in `.env.local`:
 
 ```
 AUTH0_SECRET
-AUTH0_ISSUER_BASE_URL
+AUTH0_DOMAIN                 # The login. Ending in .auth0.com = Auth0, anything else = our own login service (same API)
+AUTH0_ISSUER_BASE_URL        # The same as https://<AUTH0_DOMAIN>, no slash at the end; always change both together
 AUTH0_CLIENT_ID
 AUTH0_CLIENT_SECRET
 AUTH0_MGMT_CLIENT_ID

@@ -11,6 +11,7 @@ vi.mock("@/lib/preorder-pricebooks", async (importOriginal) => ({
 
 import { startDb, stopDb, clearDb, create, get } from "./helpers/db";
 import { baseCampaign } from "./helpers/fixtures";
+import { setAgentIdentityLookupForTests } from "@/lib/agent-identity";
 import { loadEffectiveCampaignForPartner } from "@/lib/preorder";
 import { campaigns, type IPreorderCampaign } from "@/models/preorder-campaign";
 import { mkCustomers } from "@/models/mk-customer";
@@ -50,6 +51,7 @@ vi.spyOn(console, "info").mockImplementation(() => undefined);
 beforeAll(async () => {
   process.env.AGENT_WRITE_TOKEN = WRITE;
   process.env.AGENT_READ_TOKEN = READ;
+  setAgentIdentityLookupForTests(async () => ({ email: ACTOR.email, roles: ["preorder-admin"] }));
   await startDb();
 });
 afterAll(async () => {

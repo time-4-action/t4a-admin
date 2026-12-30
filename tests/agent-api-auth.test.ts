@@ -48,11 +48,23 @@ describe("middleware (lib/proxy.ts)", () => {
   it("keeps every other path behind the session gate", async () => {
     for (const p of ["/api/agents", "/api/agent-x", "/api/agentx/customers", "/api/admin/users", "/api/admin/preorder/campaigns", "/users"]) {
       const res = await proxy(new NextRequest(`http://admin.test${p}`));
-      expect(res.status, p).toBe(302);
-      expect(res.headers.get("location"), p).toContain("/auth/login");
+      expect(res.status, p).toBe(p.startsWith("/api/") ? 401 : 302);
+      if (!p.startsWith("/api/")) expect(res.headers.get("location"), p).toContain("/auth/login");
       expect(res.headers.get("x-middleware-next"), p).toBeNull();
     }
     expect(auth0Mock.middleware).toHaveBeenCalled();
+  });
+
+  it("without a login: a page's request gets 401 JSON, an opened link goes to the login", async () => {
+    for (const p of ["/api/portal/preorder/submissions", "/api/portal/documents/1/file", "/api/admin/users"]) {
+      const ask = (mode?: string) => proxy(new NextRequest(`http://admin.test${p}`, { headers: mode ? { "sec-fetch-mode": mode } : {} }));
+      for (const mode of ["cors", "same-origin", "no-cors", undefined]) {
+        const res = await ask(mode);
+        expect([res.status, await res.json()], `${p} ${mode}`).toEqual([401, { error: "Log in again." }]);
+      }
+      const link = await ask("navigate");
+      expect([link.status, link.headers.get("location")], p).toEqual([302, `http://admin.test/auth/login?returnTo=${encodeURIComponent(p)}`]);
+    }
   });
 
   it("dot segments cannot climb out of /api/agent (the URL is normalized first)", async () => {
@@ -60,7 +72,7 @@ describe("middleware (lib/proxy.ts)", () => {
       const req = new NextRequest(`http://admin.test${p}`);
       expect(isAgentApiPath(req.nextUrl.pathname), p).toBe(false);
       const res = await proxy(req);
-      expect(res.status, p).toBe(302);
+      expect(res.status, p).toBe(req.nextUrl.pathname.startsWith("/api/") ? 401 : 302);
     }
   });
 });

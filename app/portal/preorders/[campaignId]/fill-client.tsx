@@ -38,6 +38,7 @@ import {
   Plus,
 } from "lucide-react";
 import { GuidedTour, type TourStep } from "@/components/guided-tour";
+import { isProblem, PROBLEMS, problemOf, readAnswer, saysWhatHappened } from "./problem";
 import { fmtMoney } from "@/app/preorder/preorder-shared";
 import { computeConfirmedTotals, flattenRows } from "@/types/preorder";
 import { vatIsMissing, vatLabel, toCents, fromCents, splitGross, addVat } from "@/lib/pricing";
@@ -192,9 +193,13 @@ export default function FillClient({
     formKeyRef.current ||= readUnsaved(campaignId, account, subIdRef.current)?.formKey ?? newFormKey();
     qs.set("form", formKeyRef.current);
     const q = qs.toString();
-    const r = await fetch(`/api/portal/preorder/campaigns/${campaignId}${q ? `?${q}` : ""}`, { cache: "no-store" });
-    const data = await r.json();
-    if (!r.ok) throw new Error(data?.error === "no-account" ? "no-account" : "not-found");
+    const r = await fetch(`/api/portal/preorder/campaigns/${campaignId}${q ? `?${q}` : ""}`, { cache: "no-store" }).catch(() => {
+      throw new Error("later");
+    });
+    const data = await readAnswer(r);
+    const problem = problemOf(r.status, data);
+    if (problem) throw new Error(problem);
+    if (!r.ok) throw new Error(data.error === "no-account" ? "no-account" : "not-found");
     return data as LoadData;
   }, [campaignId, account, startNew]);
 
@@ -397,16 +402,16 @@ export default function FillClient({
             body: JSON.stringify({ campaignId, submissionId: subIdRef.current || undefined, formKey: formKeyRef.current, known: knownRef.current, account: account || undefined, quantities, terms, action }),
           });
         let r = await send();
-        let data = await r.json();
+        let data = await readAnswer(r);
         const settle = () =>
-          r.status === 409 && data.submission
+          r.status === 409 && data?.submission
             ? settleEntries({ known: knownRef.current, quantities, terms, submitting: action === "submit" && unconfirmed }, data.submission, !!data.ofForm)
             : null;
         if (settle() === "mine") {
           knownRef.current = knownState(data.submission);
           subIdRef.current = data.submission.id;
           r = await send();
-          data = await r.json();
+          data = await readAnswer(r);
         }
         const verdict = settle();
         if (verdict === "choose" || verdict === "submitted") return showConflict(data.submission);
@@ -414,11 +419,11 @@ export default function FillClient({
           subIdRef.current = data.submission.id;
           return showArrived(await load());
         }
-        // A 5xx says nothing about whether it was done, and neither does "no account": that is
-        // also the answer while the customer cannot be looked up.
-        answered = r.status < 500 && data?.error !== "no-account";
-        if (r.status === 409 && data?.error === "locked") throw new Error("This preorder is locked. Please contact us to make changes.");
-        if (!r.ok) throw new Error(data?.message ?? data?.error ?? "Save failed");
+        answered = saysWhatHappened(r.status, data, unconfirmed);
+        const problem = problemOf(r.status, data);
+        if (problem) throw new Error(problem);
+        if (r.status === 409 && data.error === "locked") throw new Error("This preorder is locked. Please contact us to make changes.");
+        if (!r.ok) throw new Error(data.message ?? data.error ?? "Save failed");
         if (data.submission?.id) subIdRef.current = data.submission.id;
         knownRef.current = knownState(data.submission);
         forgetUnsaved(campaignId, account, subIdRef.current);
@@ -451,12 +456,13 @@ export default function FillClient({
         }
         setTimeout(() => setFlash(null), 4500);
       } catch (e) {
+        const message = e instanceof Error ? e.message : "Save failed";
         if (action === "submit") {
           setUnconfirmed(!answered);
-          if (!answered) return;
+          if (!answered) return void (message === "login" && setError(message));
           keep(false);
         }
-        setError(e instanceof Error ? e.message : "Save failed");
+        setError(message);
       } finally {
         setBusy(null);
       }
@@ -522,7 +528,9 @@ export default function FillClient({
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ campaignId, submissionId: subIdRef.current || undefined, formKey: formKeyRef.current, known: knownRef.current, account: account || undefined, quantities, terms, action: "save" }),
         });
-        const data = await r.json().catch(() => ({}));
+        const data = await readAnswer(r);
+        const problem = problemOf(r.status, data);
+        if (problem) throw new Error(problem);
         if (r.status === 409 && data.submission) {
           const verdict = settleEntries({ known: knownRef.current, quantities, terms, submitting: false }, data.submission, !!data.ofForm);
           // Typed more while this was on its way: that was not submitted.
@@ -533,7 +541,8 @@ export default function FillClient({
           if (verdict === "arrived") return showArrived(await load());
           return setAutoState("pending");
         }
-        if (!r.ok) throw new Error(data?.message ?? data?.error ?? "Autosave failed");
+        if (!r.ok) throw new Error(data.message ?? data.error ?? "Autosave failed");
+        setError((shown) => (isProblem(shown) ? null : shown));
         if (data.submission) {
           if (data.submission.id) subIdRef.current = data.submission.id;
           knownRef.current = knownState(data.submission);
@@ -546,8 +555,9 @@ export default function FillClient({
         if (readUnsaved(campaignId, account, "")?.submitting || readUnsaved(campaignId, account, subIdRef.current)?.submitting) return;
         forgetUnsaved(campaignId, account, subIdRef.current);
         if (dirtyRef.current) keepRef.current(false);
-      } catch {
+      } catch (e) {
         setAutoState("error");
+        if (e instanceof Error && isProblem(e.message)) setError(e.message);
       }
     }, 1200);
     return () => clearTimeout(t);
@@ -576,8 +586,8 @@ export default function FillClient({
       if (data?.submission) setSubmission(data.submission);
       const fresh = await load();
       applyLoad(fresh);
-    } catch {
-      setError("Could not retry right now. Please try again in a moment.");
+    } catch (e) {
+      setError(e instanceof Error && e.message === "login" ? e.message : "Could not retry right now. Please try again in a moment.");
     } finally {
       setBusy(null);
     }
@@ -592,8 +602,8 @@ export default function FillClient({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ campaignId, submissionId: subIdRef.current || undefined, account: account || undefined, note: requestNote }),
       });
-      const data = await r.json();
-      if (!r.ok) throw new Error(data?.error ?? "Failed");
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(problemOf(r.status) ?? data?.error ?? "Failed");
       setSubmission((prev) => (prev ? { ...prev, unlockRequest: data.submission?.unlockRequest ?? prev.unlockRequest } : prev));
       setRequestOpen(false);
       setFlash("Change request sent — we'll be in touch.");
@@ -843,6 +853,24 @@ export default function FillClient({
       </div>
     );
   }
+  // A reload leads to the login when that has ended, and back here.
+  const reload = () => { reloadingRef.current = true; window.location.reload(); };
+  if (!campaign && isProblem(error)) {
+    const { title, text, button } = PROBLEMS[error];
+    return (
+      <div className="p-8 max-w-lg mx-auto text-center" role="alert">
+        <p className="text-[14px] font-medium text-foreground">{title}</p>
+        <p className="text-[13px] text-muted-foreground mt-1 mb-4">{text}</p>
+        <Button onClick={reload}>{button}</Button>
+      </div>
+    );
+  }
+  const errorNote = error && error !== "no-account" && error !== "not-found" && (
+    <p className="text-[12px] text-destructive text-center pt-1" role="alert">
+      {isProblem(error) ? `${PROBLEMS[error].title}. ${PROBLEMS[error].text}` : error}
+      {error === "login" && <> <button type="button" className="underline font-medium" onClick={reload}>{PROBLEMS.login.button}</button></>}
+    </p>
+  );
   if (error === "not-found" || !campaign || !sheet) {
     return (
       <div className="p-8 max-w-lg mx-auto text-center">
@@ -1145,8 +1173,9 @@ export default function FillClient({
                   {busy === "submit" ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />} Try again
                 </Button>
                 <p className="text-[11px] text-muted-foreground text-center">
-                  Still not working? <button type="button" className="underline" onClick={() => { reloadingRef.current = true; window.location.reload(); }}>Reload the page</button>
+                  Still not working? <button type="button" className="underline" onClick={reload}>Reload the page</button>
                 </p>
+                {errorNote}
               </div>
             ) : locked ? (
               <div className="p-3 space-y-2">
@@ -1176,9 +1205,7 @@ export default function FillClient({
                   </Button>
                 ) : null}
                 {flash && <p className="text-[12px] text-lime-600 dark:text-lime-400 text-center pt-1">{flash}</p>}
-                {error && error !== "no-account" && error !== "not-found" && (
-                  <p className="text-[12px] text-destructive text-center pt-1">{error}</p>
-                )}
+                {errorNote}
               </div>
             ) : (
               <div className="p-3 space-y-2">
@@ -1204,9 +1231,7 @@ export default function FillClient({
                   )}
                 </p>
                 {flash && <p className="text-[12px] text-lime-600 dark:text-lime-400 text-center pt-1">{flash}</p>}
-                {error && error !== "no-account" && error !== "not-found" && (
-                  <p className="text-[12px] text-destructive text-center pt-1">{error}</p>
-                )}
+                {errorNote}
               </div>
             )}
 

@@ -15,7 +15,7 @@ const isIdList = (v: unknown) => v === undefined || (Array.isArray(v) && v.lengt
 // must be in the customer directory. The actor is recorded as "<name> (T4A agent)"
 // in the agent's `updatedBy` and each added client's `addedBy`.
 // → 200 { agent } | 404 not an agent | 400 unknown customer ids (details.unknown).
-export const POST = agentWriteRoute<Ctx>(async (w, { params }) => {
+export const POST = agentWriteRoute<Ctx>("PUT /api/admin/portal/agents/[partnerMkId]", async (w, { params }) => {
   const partnerMkId = decodeURIComponent((await params).partnerMkId);
   w.target = partnerMkId;
   const { add, remove, note } = w.body;

@@ -9,7 +9,7 @@ export const dynamic = "force-dynamic";
 // Markets & Customers page's "Sync"). Runs in the background; the progress is the
 // `syncState` of GET /api/agent/customers.
 // → 202 { started: true, sync } | 409 { error, sync } when one is already running.
-export const POST = agentWriteRoute(async (w) => {
+export const POST = agentWriteRoute("POST /api/admin/preorder/customers/sync", async (w) => {
   w.target = "mk-customer-directory";
   const started = await startMkCustomerSync();
   const sync = await getSyncState();

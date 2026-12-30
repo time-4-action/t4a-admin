@@ -9,6 +9,7 @@ import RoleDialog from "@/components/role-dialog";
 import AiAccessDialog from "@/components/ai-access-dialog";
 import EditUserDialog from "@/components/edit-user-dialog";
 import DeleteUserDialog from "@/components/delete-user-dialog";
+import { BlockedBadge } from "@/components/blocked-badge";
 import Link from "next/link";
 import { useCurrency } from "@/lib/currency-context";
 import { isAiRole } from "@/lib/ai-role";
@@ -43,7 +44,7 @@ type AiFilter = "all" | "ai" | "no-ai";
 export default function UsersPage() {
   const [users, setUsers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
-  const [me, setMe] = useState<string | null>(null);
+  const [me, setMe] = useState<{ id: string | null; endsLogins: boolean } | null>(null);
   const [chatUnavailable, setChatUnavailable] = useState(false);
   const [allRoles, setAllRoles] = useState<Role[]>([]);
   const [search, setSearch] = useState("");
@@ -68,7 +69,7 @@ const [aiConfirmTarget, setAiConfirmTarget] = useState<any>(null);
 
   useEffect(() => {
     reload();
-    fetch("/api/admin/me").then((r) => r.json()).then((d) => setMe(d?.id ?? null)).catch(() => {});
+    fetch("/api/admin/me").then((r) => r.json()).then(setMe).catch(() => {});
     fetch("/api/admin/roles").then((r) => r.json()).then((data) => {
       if (Array.isArray(data)) setAllRoles(data);
     });
@@ -226,9 +227,12 @@ async function toggleAiAccess(user: any) {
                           <div className="flex items-center gap-3">
                             <Avatar name={u.name ?? ""} email={u.email} picture={u.picture} />
                             <div className="min-w-0">
-                              <Link href={`/users/${u.id}`} className="text-[13px] font-medium text-foreground hover:underline block truncate leading-tight">
-                                {u.name}
-                              </Link>
+                              <div className="flex items-center gap-1.5">
+                                <Link href={`/users/${u.id}`} className="text-[13px] font-medium text-foreground hover:underline block truncate leading-tight">
+                                  {u.name}
+                                </Link>
+                                {u.blocked && <BlockedBadge />}
+                              </div>
                               <span className="text-[11px] text-muted-foreground block truncate leading-tight">{u.email}</span>
                             </div>
                           </div>
@@ -299,7 +303,7 @@ async function toggleAiAccess(user: any) {
                             <Button size="sm" variant="ghost" className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground" title="Edit user" onClick={() => setEditTarget(u)}>
                               <Pencil className="w-3.5 h-3.5" />
                             </Button>
-                            {u.id !== me && (
+                            {u.id !== me?.id && (
                               <Button size="sm" variant="ghost" className="h-7 w-7 p-0 text-muted-foreground hover:text-destructive" title="Delete user" onClick={() => setDeleteTarget(u)}>
                                 <Trash2 className="w-3.5 h-3.5" />
                               </Button>
@@ -335,7 +339,7 @@ async function toggleAiAccess(user: any) {
         <RoleDialog user={roleTarget} onClose={() => { setRoleTarget(null); reload(); }} />
       )}
       {editTarget && (
-        <EditUserDialog user={editTarget} onClose={() => setEditTarget(null)} onSaved={() => { setEditTarget(null); reload(); }} />
+        <EditUserDialog user={editTarget} isSelf={editTarget.id === me?.id} endsLogins={!!me?.endsLogins} onClose={() => setEditTarget(null)} onSaved={() => { setEditTarget(null); reload(); }} />
       )}
       {deleteTarget && (
         <DeleteUserDialog user={deleteTarget} onClose={() => setDeleteTarget(null)} onDeleted={() => { setDeleteTarget(null); reload(); }} />
