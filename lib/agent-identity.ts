@@ -56,7 +56,8 @@ export async function agentPerson(
 ): Promise<{ email: string | null; roles: string[] } | { error: string; status: number }> {
   const no = (error: string, status = 403) => ({ error, status });
   const who = await lookupAgentIdentity(actor.sub).catch(() => undefined);
-  if (who === undefined) return no("could not look up the person's roles in Auth0, try again", 503);
+  // 500, because the agent takes a 503 for "not set up yet" and a proxy in front may replace the text of a 502.
+  if (who === undefined) return no(`${actor.name}'s access could not be checked right now, nothing was done; try again in a moment`, 500);
   if (who === null) return no("this person has no account in the admin");
   if (!hasAnyAccess(who.roles)) return no(`${actor.name} has no access to the admin`);
   if (canOpen(who.roles, path, method)) return who;

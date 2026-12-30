@@ -38,7 +38,7 @@ import {
   Plus,
 } from "lucide-react";
 import { GuidedTour, type TourStep } from "@/components/guided-tour";
-import { isProblem, PROBLEMS, problemOf } from "./problem";
+import { isProblem, PROBLEMS, problemOf, readAnswer, saysWhatHappened } from "./problem";
 import { fmtMoney } from "@/app/preorder/preorder-shared";
 import { computeConfirmedTotals, flattenRows } from "@/types/preorder";
 import { vatIsMissing, vatLabel, toCents, fromCents, splitGross, addVat } from "@/lib/pricing";
@@ -196,8 +196,10 @@ export default function FillClient({
     const r = await fetch(`/api/portal/preorder/campaigns/${campaignId}${q ? `?${q}` : ""}`, { cache: "no-store" }).catch(() => {
       throw new Error("later");
     });
-    const data = await r.json().catch(() => null);
-    if (!r.ok) throw new Error(problemOf(r.status) ?? (data?.error === "no-account" ? "no-account" : "not-found"));
+    const data = await readAnswer(r);
+    const problem = problemOf(r.status, data);
+    if (problem) throw new Error(problem);
+    if (!r.ok) throw new Error(data.error === "no-account" ? "no-account" : "not-found");
     return data as LoadData;
   }, [campaignId, account, startNew]);
 
@@ -400,16 +402,16 @@ export default function FillClient({
             body: JSON.stringify({ campaignId, submissionId: subIdRef.current || undefined, formKey: formKeyRef.current, known: knownRef.current, account: account || undefined, quantities, terms, action }),
           });
         let r = await send();
-        let data = await r.json().catch(() => ({}));
+        let data = await readAnswer(r);
         const settle = () =>
-          r.status === 409 && data.submission
+          r.status === 409 && data?.submission
             ? settleEntries({ known: knownRef.current, quantities, terms, submitting: action === "submit" && unconfirmed }, data.submission, !!data.ofForm)
             : null;
         if (settle() === "mine") {
           knownRef.current = knownState(data.submission);
           subIdRef.current = data.submission.id;
           r = await send();
-          data = await r.json().catch(() => ({}));
+          data = await readAnswer(r);
         }
         const verdict = settle();
         if (verdict === "choose" || verdict === "submitted") return showConflict(data.submission);
@@ -417,12 +419,11 @@ export default function FillClient({
           subIdRef.current = data.submission.id;
           return showArrived(await load());
         }
-        // A 5xx says nothing about whether it was done, and neither does "no account": that is
-        // also the answer while the customer cannot be looked up.
-        // An ended login says it about this try, not about one before it.
-        answered = r.status < 500 && data?.error !== "no-account" && !(r.status === 401 && unconfirmed);
-        if (r.status === 409 && data?.error === "locked") throw new Error("This preorder is locked. Please contact us to make changes.");
-        if (!r.ok) throw new Error(problemOf(r.status) ?? data?.message ?? data?.error ?? "Save failed");
+        answered = saysWhatHappened(r.status, data, unconfirmed);
+        const problem = problemOf(r.status, data);
+        if (problem) throw new Error(problem);
+        if (r.status === 409 && data.error === "locked") throw new Error("This preorder is locked. Please contact us to make changes.");
+        if (!r.ok) throw new Error(data.message ?? data.error ?? "Save failed");
         if (data.submission?.id) subIdRef.current = data.submission.id;
         knownRef.current = knownState(data.submission);
         forgetUnsaved(campaignId, account, subIdRef.current);
@@ -527,7 +528,9 @@ export default function FillClient({
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ campaignId, submissionId: subIdRef.current || undefined, formKey: formKeyRef.current, known: knownRef.current, account: account || undefined, quantities, terms, action: "save" }),
         });
-        const data = await r.json().catch(() => ({}));
+        const data = await readAnswer(r);
+        const problem = problemOf(r.status, data);
+        if (problem) throw new Error(problem);
         if (r.status === 409 && data.submission) {
           const verdict = settleEntries({ known: knownRef.current, quantities, terms, submitting: false }, data.submission, !!data.ofForm);
           // Typed more while this was on its way: that was not submitted.
@@ -538,7 +541,7 @@ export default function FillClient({
           if (verdict === "arrived") return showArrived(await load());
           return setAutoState("pending");
         }
-        if (!r.ok) throw new Error(problemOf(r.status) ?? data?.message ?? data?.error ?? "Autosave failed");
+        if (!r.ok) throw new Error(data.message ?? data.error ?? "Autosave failed");
         setError((shown) => (isProblem(shown) ? null : shown));
         if (data.submission) {
           if (data.submission.id) subIdRef.current = data.submission.id;

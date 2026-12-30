@@ -193,10 +193,12 @@ describe("write auth + actor (every POST route)", () => {
       return post(mod, { actor: ACTOR, ...body, ...("campaignId" in body && { campaignId: campaign._id }) }, { id: campaign._id, partnerMkId: "p1" });
     };
     for (const [name, mod, body, may] of calls) {
-      for (const [who, status] of [[null, 403], [[], 403], ["down", 503], ...all.filter((r) => !may.includes(r)).map((r) => [[r], 403])] as [typeof roles, number][]) {
+      for (const [who, status] of [[null, 403], [[], 403], ["down", 500], ...all.filter((r) => !may.includes(r)).map((r) => [[r], 403])] as [typeof roles, number][]) {
         roles = who;
         const r = await go(mod, body);
         expect([r.status, typeof r.body.error], `${name} as ${JSON.stringify(who)}`).toEqual([status, "string"]);
+        // The agent passes the text of a 500 on; a 503 it takes for "not set up yet".
+        if (who === "down") expect(r.body.error, name).toMatch(/could not be checked right now, nothing was done; try again/);
       }
     }
     expect([await count(accessGrants), run.mock.calls.length, h.callMetakocka.mock.calls.length]).toEqual([0, 0, 0]);

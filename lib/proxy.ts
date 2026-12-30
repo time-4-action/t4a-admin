@@ -44,6 +44,10 @@ export async function proxy(req: NextRequest) {
       landing.searchParams.set("returnTo", pathname + req.nextUrl.search);
       return Response.redirect(landing);
     }
+    // A page's request gets an answer it can read. A link to a file opens the login.
+    if (pathname.startsWith("/api/") && req.headers.get("sec-fetch-mode") !== "navigate") {
+      return NextResponse.json({ error: "Log in again." }, { status: 401 });
+    }
     const loginUrl = new URL("/auth/login", req.nextUrl.origin);
     loginUrl.searchParams.set("returnTo", pathname);
     return Response.redirect(loginUrl);
