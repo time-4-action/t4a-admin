@@ -15,6 +15,8 @@ export default function NewUserPage() {
   const [confirm, setConfirm] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [sendEmail, setSendEmail] = useState(false);
+  const [createdId, setCreatedId] = useState("");
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -34,6 +36,17 @@ export default function NewUserPage() {
       setError(data.error ?? "Failed to create user.");
       setSaving(false);
       return;
+    }
+    if (sendEmail) {
+      const { user_id: id } = await res.json();
+      const sent = await fetch(`/api/admin/users/${encodeURIComponent(id)}/send-password-reset`, { method: "POST" });
+      if (!sent.ok) {
+        const data = await sent.json().catch(() => ({}));
+        setError(`The user was created, but the email was not sent: ${data.error ?? "try again later."}`);
+        setCreatedId(id);
+        setSaving(false);
+        return;
+      }
     }
     router.push("/users");
   }
@@ -101,12 +114,29 @@ export default function NewUserPage() {
                 required
               />
             </div>
-            {error && <p className="text-sm text-destructive">{error}</p>}
+            <label className="flex items-start gap-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={sendEmail}
+                onChange={(e) => setSendEmail(e.target.checked)}
+                className="mt-0.5 rounded border-border"
+              />
+              <span className="text-sm text-muted-foreground">
+                Email them a link to set their own password. Without this nobody is emailed.
+              </span>
+            </label>
+            {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
             <div className="flex gap-2 pt-2">
-              <Button type="submit" disabled={saving} className="gap-1.5">
-                {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                {saving ? "Creating…" : "Create user"}
-              </Button>
+              {createdId ? (
+                <Button type="button" onClick={() => router.push(`/users/${encodeURIComponent(createdId)}`)}>
+                  Open the user
+                </Button>
+              ) : (
+                <Button type="submit" disabled={saving} className="gap-1.5">
+                  {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {saving ? "Creating…" : "Create user"}
+                </Button>
+              )}
               <Button type="button" variant="outline" onClick={() => router.push("/users")}>
                 Cancel
               </Button>

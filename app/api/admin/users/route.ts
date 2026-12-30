@@ -4,7 +4,7 @@ import { listAllUsers, getRolesByUserId } from "@/lib/auth0-mgmt";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
 import { isDevRole } from "@/lib/ai-role";
 import { canSee } from "@/lib/access";
-import { refuse, requireSection } from "@/lib/route-guard";
+import { auth0Failure, refuse, requireSection } from "@/lib/route-guard";
 import { newUserFields } from "@/lib/user-fields";
 import { NextRequest, NextResponse } from "next/server";
 
@@ -57,7 +57,8 @@ export async function GET() {
   }
 }
 
-// Create a user: { name, username, email, password }.
+// Create a user: { name, username, email, password }. Nobody is emailed:
+// that takes a POST to /api/admin/users/[id]/send-password-reset afterwards.
 export async function POST(req: NextRequest) {
   const caller = await requireSection("general");
   if (caller instanceof NextResponse) return caller;
@@ -67,12 +68,13 @@ export async function POST(req: NextRequest) {
     const mgmt = getMgmtClient();
     const created = await mgmt.users.create({
       connection: process.env.AUTH0_DB_CONNECTION ?? "Username-Password-Authentication",
+      verify_email: false,
       ...parsed.fields,
     });
     invalidateAuth0Cache();
     return NextResponse.json(created, { status: 201 });
   } catch (err) {
     console.error("POST /api/admin/users error:", err);
-    return NextResponse.json({ error: String(err) }, { status: 500 });
+    return auth0Failure(err, "Failed to create the user");
   }
 }

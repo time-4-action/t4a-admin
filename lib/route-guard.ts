@@ -43,8 +43,12 @@ export function roleChangeRefused(roles: string[], name: string): string | null 
   return null;
 }
 
-/** An Auth0 error as an answer: its status and message when it has them. */
+/** An error from the login's management API as an answer: its status and message when it has them. */
 export function auth0Failure(err: unknown, fallback: string): NextResponse {
-  const e = err as { statusCode?: number; body?: { message?: string }; message?: string };
+  const e = err as { statusCode?: number; body?: { message?: string; errorCode?: string }; message?: string };
+  // The login service wants a recent login of the super admin behind the change (lib/acting-token.ts).
+  if (e?.body?.errorCode === "super_admin_required") {
+    return refuse("Only a super admin can do this, and only while logged in to the admin. If you are one, log out, log in again and repeat it.");
+  }
   return refuse(e?.body?.message ?? e?.message ?? fallback, e?.statusCode ?? 500);
 }

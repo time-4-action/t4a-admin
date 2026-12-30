@@ -93,11 +93,17 @@ export default function NewAccessTypePage() {
         const [resource_server_identifier, permission_name] = key.split("||");
         return { resource_server_identifier, permission_name };
       });
-      await fetch(`/api/admin/roles/${encodeURIComponent(roleId)}/permissions`, {
+      const permRes = await fetch(`/api/admin/roles/${encodeURIComponent(roleId)}/permissions`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ permissions }),
       });
+      if (!permRes.ok) {
+        const body = await permRes.json().catch(() => ({}));
+        setError(`The access type was created without its permissions: ${body.error ?? "they were not saved."} Add them in the list of access types.`);
+        setSaving(false);
+        return;
+      }
     }
 
     router.push("/roles");

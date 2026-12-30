@@ -1,4 +1,6 @@
 import { assertChatPurgeable, CHAT_UNAVAILABLE, ChatUnavailable, purgeChatUser } from "@/lib/chat-db";
+import { actingHeaders } from "@/lib/acting-token";
+import { auth0 } from "@/lib/auth";
 import { getMgmtClient } from "@/lib/mgmt";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
 import { isSuperAdmin } from "@/lib/access";
@@ -62,13 +64,12 @@ export async function PATCH(req: NextRequest) {
   const token = await getMgmtToken();
   const res = await fetch(`${domain}/api/v2/users/${encodeURIComponent(userId)}`, {
     method: "PATCH",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, ...(await actingHeaders(auth0)) },
     body: JSON.stringify(payload),
   });
 
   if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    return NextResponse.json({ error: err.message ?? "Failed to update" }, { status: res.status });
+    return auth0Failure({ statusCode: res.status, body: await res.json().catch(() => ({})) }, "Failed to update");
   }
   invalidateAuth0Cache();
   return NextResponse.json({ ok: true });
@@ -105,7 +106,11 @@ export async function DELETE(req: NextRequest) {
     }
   }
 
-  await mgmt.users.delete(userId);
+  try {
+    await mgmt.users.delete(userId, { headers: await actingHeaders(auth0) });
+  } catch (err) {
+    return auth0Failure(err, "Failed to delete");
+  }
   invalidateAuth0Cache();
 
   if (purge) await purgeChatUser(userId);

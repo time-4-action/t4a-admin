@@ -1,16 +1,25 @@
 // The user and role routes, called both ways they can be: by a signed-in browser through
-// the middleware, and by the agent bridge. Auth0 is an in-memory stand-in; nothing leaves
-// the process.
+// the middleware, and by the agent bridge, with Auth0 as the login and with our own login
+// service. Both are an in-memory stand-in; nothing leaves the process.
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
 type Role = { id: string; name: string; description?: string };
 const h = vi.hoisted(() => ({
+  sessionRoles: [] as string[],
   session: null as unknown,
-  users: new Map<string, { user_id: string; name: string; email?: string; picture?: string }>(),
+  users: new Map<string, { user_id: string; name: string; email?: string; picture?: string; blocked?: boolean }>(),
   roles: new Map<string, { id: string; name: string; description?: string }>(),
   held: new Map<string, Set<string>>(),
   calls: [] as string[],
+  // The headers that came with each change through the management client.
+  sent: [] as (Record<string, string> | undefined)[],
+  // What the management API answers to the next changes instead of doing them.
+  refusal: null as { status: number; body: { message: string; errorCode?: string } } | null,
+  // The login check: true or false is the service's answer, a number is an error status.
+  active: true as boolean | number,
+  checks: 0,
+  renewed: 0,
   down: false,
 }));
 
@@ -19,6 +28,10 @@ vi.mock("@auth0/nextjs-auth0/server", async () => {
   return {
     Auth0Client: class {
       async getSession() { return h.session; }
+      async getAccessToken() {
+        h.renewed++;
+        h.session = loginSession(h.sessionRoles, 0);
+      }
       async middleware() { return NextResponse.next(); }
     },
   };
@@ -38,30 +51,42 @@ vi.mock("@/lib/mgmt", () => {
   const up = () => { if (h.down) throw Object.assign(new Error("Auth0 is down"), { statusCode: 503 }); };
   const found = <T,>(v: T | undefined) => { up(); if (!v) throw Object.assign(new Error("not found"), { statusCode: 404 }); return v; };
   const log = (s: string) => void h.calls.push(s);
+  const change = (s: string, o?: { headers?: Record<string, string> }) => {
+    h.sent.push(o?.headers);
+    if (h.refusal) throw Object.assign(new Error("Status code: " + h.refusal.status), { statusCode: h.refusal.status, body: h.refusal.body });
+    log(s);
+  };
+  type Opt = { headers?: Record<string, string> };
   return {
     getMgmtClient: () => ({
+      // As the real one: an error status is an answer, not an exception.
+      fetch: async (path: string, init: RequestInit) => {
+        if (h.refusal) return Response.json(h.refusal.body, { status: h.refusal.status });
+        log(`${init.method} ${decodeURIComponent(path)}`);
+        return Response.json({ ok: true }, { status: 202 });
+      },
       users: {
         list: async () => page([...h.users.values()]),
         get: async (id: string) => found(h.users.get(id)),
-        create: async (u: object) => { log(`create ${JSON.stringify(u)}`); return { user_id: "auth0|new" }; },
-        delete: async (id: string) => log(`delete ${id}`),
+        create: async (u: object) => { change(`create ${JSON.stringify(u)}`); return { user_id: "auth0|new" }; },
+        delete: async (id: string, o?: Opt) => change(`delete ${id}`, o),
         roles: {
           list: async (id: string) => { up(); return page([...(h.held.get(id) ?? [])].map((r) => h.roles.get(r)!)); },
-          assign: async (id: string, b: { roles: string[] }) => log(`assign ${id} ${b.roles}`),
-          delete: async (id: string, b: { roles: string[] }) => log(`remove ${id} ${b.roles}`),
+          assign: async (id: string, b: { roles: string[] }, o?: Opt) => change(`assign ${id} ${b.roles}`, o),
+          delete: async (id: string, b: { roles: string[] }, o?: Opt) => change(`remove ${id} ${b.roles}`, o),
         },
       },
       roles: {
         list: async () => page([...h.roles.values()]),
         get: async (id: string) => found(h.roles.get(id)),
-        create: async (r: { name: string }) => { log(`role-create ${r.name}`); return { id: "rol_new", ...r }; },
-        update: async (id: string, r: { name?: string }) => { log(`role-update ${id} ${r.name}`); return { id, ...r }; },
-        delete: async (id: string) => log(`role-delete ${id}`),
+        create: async (r: { name: string }, o?: Opt) => { change(`role-create ${r.name}`, o); return { id: "rol_new", ...r }; },
+        update: async (id: string, r: { name?: string }, o?: Opt) => { change(`role-update ${id} ${r.name}`, o); return { id, ...r }; },
+        delete: async (id: string, o?: Opt) => change(`role-delete ${id}`, o),
         users: { list: async (id: string) => page([...h.held].filter(([, s]) => s.has(id)).map(([u]) => ({ user_id: u }))) },
         permissions: {
           list: async () => page([]),
-          add: async (id: string) => log(`perm-add ${id}`),
-          delete: async (id: string) => log(`perm-delete ${id}`),
+          add: async (id: string, _b: object, o?: Opt) => change(`perm-add ${id}`, o),
+          delete: async (id: string, _b: object, o?: Opt) => change(`perm-delete ${id}`, o),
         },
       },
     }),
@@ -77,6 +102,20 @@ import { clearDb, startDb, stopDb } from "./helpers/db";
 import { seedConversation, seedLimit, seedUsage } from "./helpers/seed";
 import * as bridge from "@/app/api/agent/admin/route";
 
+/** What the browser's session cookie holds, from a login `age` seconds ago. Each has its own ID token. */
+let logins = 0;
+function loginSession(roles: string[], age: number) {
+  h.sessionRoles = roles;
+  const claims = Buffer.from(JSON.stringify({ [ROLE_CLAIM]: roles, iat: Math.floor(Date.now() / 1000) - age, jti: ++logins })).toString("base64url");
+  return { user: { sub: "auth0|me", email: "me@example.com" }, tokenSet: { idToken: `x.${claims}.x` } };
+}
+const idToken = () => (h.session as ReturnType<typeof loginSession>).tokenSet.idToken;
+
+const LOGINS = { Auth0: "tenant.eu.auth0.com", "login service": "login.example.com" };
+function useLogin(login: keyof typeof LOGINS) {
+  Object.assign(process.env, { AUTH0_DOMAIN: LOGINS[login], AUTH0_ISSUER_BASE_URL: `https://${LOGINS[login]}` });
+}
+
 const role = (name: string) => `rol_${name.toLowerCase().replace(/\W+/g, "_")}`;
 const ROLES = ["admin", "user-admin", "access-admin", "ai-admin", "warranty-admin", "partners-admin", "automation-admin", "builder-admin", "documents-admin", "preorder-admin", "customers-admin", "agent-admin", "AI User", "export", "dev"];
 const SECTION_ONLY = ["warranty-admin", "partners-admin", "automation-admin", "builder-admin", "documents-admin", "preorder-admin", "customers-admin"];
@@ -89,14 +128,23 @@ function person(id: string, ...roles: string[]) {
 beforeAll(async () => {
   await startDb();
   Object.assign(process.env, {
-    AUTH0_SECRET: "test", AUTH0_ISSUER_BASE_URL: "https://auth.invalid", AUTH0_CLIENT_ID: "x", AUTH0_MGMT_CLIENT_ID: "x", AUTH0_MGMT_CLIENT_SECRET: "x",
+    AUTH0_SECRET: "test", AUTH0_CLIENT_ID: "x", AUTH0_CLIENT_SECRET: "x", AUTH0_MGMT_CLIENT_ID: "x", AUTH0_MGMT_CLIENT_SECRET: "x",
     AGENT_WRITE_TOKEN: "w".repeat(64), AGENT_READ_TOKEN: "r".repeat(64),
   });
   vi.spyOn(console, "info").mockImplementation(() => {});
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
-    if (url === "https://auth.invalid/oauth/token") return Response.json({ access_token: "t", expires_in: 3600 });
-    if (url.startsWith("https://auth.invalid/")) {
+    const { origin, pathname } = new URL(url);
+    if (origin !== process.env.AUTH0_ISSUER_BASE_URL) throw new Error(`unexpected request to ${url}`);
+    if (pathname === "/oauth/token") return Response.json({ access_token: "t", expires_in: 3600 });
+    if (pathname === "/api/auth/session-check") {
+      h.checks++;
+      return typeof h.active === "number" ? new Response(null, { status: h.active }) : Response.json({ active: h.active });
+    }
+    if (pathname.startsWith("/api/v2/") || pathname === "/dbconnections/change_password") {
+      const { "x-acting-token": acting } = (init?.headers ?? {}) as Record<string, string>;
+      h.sent.push(acting === undefined ? {} : { "x-acting-token": acting });
+      if (h.refusal) return Response.json(h.refusal.body, { status: h.refusal.status });
       h.calls.push(`${init?.method} ${decodeURIComponent(new URL(url).pathname)} ${init?.body}`);
       return Response.json({});
     }
@@ -114,7 +162,9 @@ beforeEach(async () => {
   await seedLimit({ userId: "auth0|plain", limitUsd: 5, period: "daily" });
   await seedConversation({ userId: "auth0|plain", title: "Private", messages: [{ role: "user", content: "hello" }] });
   invalidateAuth0Cache();
-  h.calls.length = 0;
+  h.calls.length = h.sent.length = h.checks = h.renewed = 0;
+  h.refusal = null;
+  h.active = true;
   h.down = false;
   h.users.clear();
   h.held.clear();
@@ -131,8 +181,7 @@ type Caller = (roles: string[], method: string, path: string, body?: unknown) =>
 
 // The middleware first; when it lets the request through, the route itself.
 const browser: Caller = async (roles, method, path, body) => {
-  const claims = Buffer.from(JSON.stringify({ [ROLE_CLAIM]: roles })).toString("base64url");
-  h.session = { user: { sub: "auth0|me", email: "me@example.com" }, tokenSet: { idToken: `x.${claims}.x` } };
+  h.session = loginSession(roles, 0);
   const req = () => new NextRequest(`http://admin.test${path}`, { method, body: body === undefined ? undefined : JSON.stringify(body) });
   const gate = await proxy(req());
   if (gate.headers.get("x-middleware-next") !== "1") return { status: gate.status, body: await gate.json().catch(() => null) };
@@ -157,7 +206,11 @@ const U = "/api/admin/users";
 const PLAIN = `${U}/auth0%7Cplain`, BOSS = `${U}/auth0%7Cboss`, KEEPER = `${U}/auth0%7Ckeeper`, ME = `${U}/auth0%7Cme`;
 const R = "/api/admin/roles";
 
-describe.each([["browser", browser], ["agent bridge", agent]] as [string, Caller][])("%s", (_name, call) => {
+describe.each([
+  ["browser", "Auth0", browser], ["agent bridge", "Auth0", agent],
+  ["browser", "login service", browser], ["agent bridge", "login service", agent],
+] as [string, keyof typeof LOGINS, Caller][])("%s, %s", (_name, login, call) => {
+  beforeAll(() => useLogin(login));
   const changed = () => h.calls.length;
 
   describe("section roles without Users or Access", () => {
@@ -201,7 +254,8 @@ describe.each([["browser", browser], ["agent bridge", agent]] as [string, Caller
     it("creates with the form's fields only", async () => {
       const form = { name: "N", username: "n", email: "n@example.com", password: "p" };
       expect((await call(["user-admin"], "POST", U, form)).status).toBe(201);
-      expect(JSON.parse(h.calls[0].slice(7))).toEqual({ connection: "Username-Password-Authentication", ...form });
+      expect(JSON.parse(h.calls[0].slice(7))).toEqual({ connection: "Username-Password-Authentication", verify_email: false, ...form });
+      expect(changed()).toBe(1); // and nothing that would email the person
       h.calls.length = 0;
       for (const extra of [{ connection: "other" }, { app_metadata: {} }, { email: 5 }, { email: "" }]) {
         expect((await call(["admin"], "POST", U, { ...form, ...extra })).status, JSON.stringify(extra)).toBe(400);
@@ -251,7 +305,8 @@ describe.each([["browser", browser], ["agent bridge", agent]] as [string, Caller
     it("the reset email goes to the address on record", async () => {
       expect((await call(["user-admin"], "POST", `${PLAIN}/send-password-reset`, { email: "someone@example.com" })).status).toBe(200);
       expect(h.calls).toHaveLength(1);
-      expect(JSON.parse(h.calls[0].split(" ").slice(2).join(" ")).email).toBe("plain@example.com");
+      if (login === "Auth0") expect(JSON.parse(h.calls[0].split(" ").slice(2).join(" ")).email).toBe("plain@example.com");
+      else expect(h.calls[0]).toBe("POST users/auth0|plain/send-password-reset");
       for (const r of ["access-admin", "ai-admin"]) expect((await call([r], "POST", `${PLAIN}/send-password-reset`, {})).status).toBe(403);
       expect(changed()).toBe(1);
     });
@@ -401,5 +456,109 @@ describe("what a refused caller gets", () => {
 
   it("the bridge names the sections that would do", async () => {
     expect((await agent(["warranty-admin"], "PUT", `${PLAIN}/limit`, {})).body.error).toBe("Me has no access to the Users or AI section (needs one of: admin, user-admin, ai-admin)");
+  });
+});
+
+// Every change to a person or a role: [method, path, body].
+const CHANGES: [string, string, unknown?][] = [
+  ["PATCH", BOSS, { blocked: true }], ["DELETE", BOSS, {}],
+  ["PATCH", `${PLAIN}/roles`, { assign: [role("admin")] }], ["PATCH", `${BOSS}/roles`, { remove: [role("admin")] }],
+  ["POST", R, { name: "new-admin" }], ["PATCH", `${R}/${role("agent-admin")}`, { description: "d" }], ["DELETE", `${R}/${role("agent-admin")}`],
+  ["POST", `${R}/${role("agent-admin")}/permissions`, { permissions: [{}] }], ["DELETE", `${R}/${role("agent-admin")}/permissions`, { permissions: [{}] }],
+];
+/** Like browser(), with a login of `age` seconds ago. */
+async function changeAfter(age: number, [method, path, body]: (typeof CHANGES)[number]) {
+  h.session = loginSession(["admin"], age);
+  const hit = matchRoute(path)!;
+  const res = await hit.route.mod[method as BridgeMethod]!(new NextRequest(`http://admin.test${path}`, { method, body: JSON.stringify(body ?? {}) }), { params: Promise.resolve(hit.params) });
+  return { status: res.status, body: await res.json() };
+}
+
+describe("the super admin's login goes along with a change", () => {
+  it.each(CHANGES)("%s %s", async (...change) => {
+    useLogin("login service");
+    expect((await changeAfter(10, change)).status).toBeLessThan(300);
+    expect([h.sent, h.renewed]).toEqual([[{ "x-acting-token": idToken() }], 0]);
+    // Older than two minutes: renewed first, and the new one is sent.
+    h.sent.length = 0;
+    expect((await changeAfter(600, change)).status).toBeLessThan(300);
+    expect([h.sent, h.renewed]).toEqual([[{ "x-acting-token": idToken() }], 1]);
+
+    useLogin("Auth0");
+    h.sent.length = h.renewed = 0;
+    expect((await changeAfter(600, change)).status).toBeLessThan(300);
+    expect([h.sent, h.renewed]).toEqual([[{}], 0]);
+  });
+
+  it.each(CHANGES)("%s %s: a refusal says what to do", async (...change) => {
+    useLogin("login service");
+    h.refusal = { status: 403, body: { message: "Send their login in X-Acting-Token.", errorCode: "super_admin_required" } };
+    expect(await changeAfter(10, change)).toEqual({ status: 403, body: { error: expect.stringContaining("log out, log in again and repeat it") } });
+  });
+});
+
+describe("what the login service refuses reaches the page", () => {
+  beforeAll(() => useLogin("login service"));
+  it("a new user it does not accept", async () => {
+    h.refusal = { status: 400, body: { message: "PasswordStrengthError: use 10 to 128 characters" } };
+    expect(await browser(["user-admin"], "POST", U, { email: "n@example.com", password: "p" })).toEqual({ status: 400, body: { error: h.refusal.body.message } });
+  });
+  it("a reset email that was not sent is not reported as sent", async () => {
+    h.refusal = { status: 503, body: { message: "Mail is switched off." } };
+    expect(await browser(["user-admin"], "POST", `${PLAIN}/send-password-reset`)).toEqual({ status: 503, body: { error: "Mail is switched off." } });
+  });
+});
+
+describe("a login that no longer counts", () => {
+  const open = (path: string) => proxy(new NextRequest(`http://admin.test${path}`));
+  beforeEach(() => { useLogin("login service"); h.session = loginSession(["admin"], 0); });
+
+  it("goes back to the login, an API call gets a 401, and it is asked once", async () => {
+    h.active = false;
+    for (const path of ["/users?tab=2", "/portal/invoices", "/portal"]) {
+      const res = await open(path);
+      expect([res.status, res.headers.get("location")], path).toEqual([303, `http://admin.test/auth/login?returnTo=${encodeURIComponent(path)}`]);
+    }
+    for (const path of [U, "/api/portal/me"]) expect((await open(path)).status, path).toBe(401);
+    expect(h.checks).toBe(1);
+  });
+
+  it("a login that counts opens the page, and the roles still decide", async () => {
+    expect((await open("/users")).headers.get("x-middleware-next")).toBe("1");
+    h.session = loginSession(["warranty-admin"], 0);
+    expect((await open("/users")).headers.get("location")).toBe("http://admin.test/forbidden");
+  });
+
+  it("with Auth0 nothing is asked", async () => {
+    useLogin("Auth0");
+    h.active = false;
+    expect((await open("/users")).headers.get("x-middleware-next")).toBe("1");
+    expect(h.checks).toBe(0);
+  });
+
+  it("no answer: an error page, never a redirect", async () => {
+    h.active = 500;
+    for (const path of ["/users", U]) {
+      const res = await open(path);
+      expect([res.status, res.headers.get("location"), res.headers.get("retry-after")], path).toEqual([503, null, "10"]);
+    }
+  });
+});
+
+describe("a blocked person behind the agent", () => {
+  it.each(["Auth0", "login service"] as const)("counts as not found with %s", async (login) => {
+    useLogin(login);
+    person("me", "admin");
+    const ask = async () => {
+      invalidateAuth0Cache();
+      return (await bridge.POST(new Request("http://admin.test/api/agent/admin", {
+        method: "POST",
+        headers: { authorization: `Bearer ${process.env.AGENT_WRITE_TOKEN}` },
+        body: JSON.stringify({ actor: { sub: "auth0|me", name: "Me" }, method: "GET", path: U }),
+      }))).status;
+    };
+    expect(await ask()).toBe(200);
+    h.users.get("auth0|me")!.blocked = true;
+    expect(await ask()).toBe(403);
   });
 });

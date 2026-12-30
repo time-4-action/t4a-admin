@@ -233,11 +233,11 @@ export const BRIDGE_ROUTES: BridgeRoute[] = [
     DELETE: "Delete a user, with { purge: true } their AI usage, limit and conversations too.\nSomeone with an admin role can only be deleted by a super admin.",
   } },
   { pattern: "/api/admin/users/[id]/send-password-reset", mod: r43 as unknown as BridgeRoute["mod"], header: "", methods: {
-    POST: "Auth0 emails the user a link to set a new password, always to the address on record.",
+    POST: "The login emails the user a link to set a new password, always to the address on record.",
   } },
   { pattern: "/api/admin/users", mod: r44 as unknown as BridgeRoute["mod"], header: "", methods: {
     GET: "The user list. The Users section gets everything; Assign Access only who the people are\nand which roles they hold.",
-    POST: "Create a user: { name, username, email, password }.",
+    POST: "Create a user: { name, username, email, password }. Nobody is emailed:\nthat takes a POST to /api/admin/users/[id]/send-password-reset afterwards.",
   } },
   { pattern: "/api/automation/[type]/run", mod: r45 as unknown as BridgeRoute["mod"], header: "", methods: {
     POST: "POST — trigger a sync now. The service responds 202 (started) or 409 (already running).\n`?dryRun=true` is forwarded to the service (customer + pricelist syncs) to preview\nwithout writing.",

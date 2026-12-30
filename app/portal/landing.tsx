@@ -64,9 +64,10 @@ const CTA_BASE =
 
 export function PortalLanding({ returnTo }: { returnTo?: string }) {
   const target = sanitizeReturnTo(returnTo) ?? "/portal";
-  const loginHref = `/auth/login?returnTo=${encodeURIComponent(target)}`;
-  // Extra query params on /auth/login are forwarded to Auth0 as authorization
-  // params; screen_hint=signup opens Universal Login on the sign-up tab.
+  // Extra query params on /auth/login are forwarded to the login as authorization
+  // params. ui=portal: its pages look like the portal, whatever address this is.
+  // screen_hint=signup opens the sign-up page.
+  const loginHref = `/auth/login?returnTo=${encodeURIComponent(target)}&ui=portal`;
   const signupHref = `${loginHref}&screen_hint=signup`;
 
   return (

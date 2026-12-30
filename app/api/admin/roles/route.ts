@@ -1,8 +1,10 @@
+import { actingHeaders } from "@/lib/acting-token";
+import { auth0 } from "@/lib/auth";
 import { getMgmtClient } from "@/lib/mgmt";
 import { listAllRoles } from "@/lib/auth0-mgmt";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
 import { isDevRole } from "@/lib/ai-role";
-import { refuse, requireSection, roleChangeRefused } from "@/lib/route-guard";
+import { auth0Failure, refuse, requireSection, roleChangeRefused } from "@/lib/route-guard";
 import { NextRequest, NextResponse } from "next/server";
 
 export async function GET() {
@@ -30,12 +32,11 @@ export async function POST(req: NextRequest) {
     const refused = roleChangeRefused(caller, name);
     if (refused) return refuse(refused);
     const mgmt = getMgmtClient();
-    const data = await mgmt.roles.create({ name: name.trim(), description: description?.trim() ?? "" });
+    const data = await mgmt.roles.create({ name: name.trim(), description: description?.trim() ?? "" }, { headers: await actingHeaders(auth0) });
     invalidateAuth0Cache();
     return NextResponse.json({ id: (data as any).id, name: (data as any).name, description: (data as any).description ?? "" }, { status: 201 });
   } catch (err: any) {
     console.error("[POST /api/admin/roles]", err);
-    const status = err?.statusCode ?? 500;
-    return NextResponse.json({ error: err?.body?.message ?? err?.message ?? "Failed to create role" }, { status });
+    return auth0Failure(err, "Failed to create role");
   }
 }

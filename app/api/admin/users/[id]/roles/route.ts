@@ -1,10 +1,12 @@
+import { actingHeaders } from "@/lib/acting-token";
+import { auth0 } from "@/lib/auth";
 import { getMgmtClient } from "@/lib/mgmt";
 import { listAllRolesNow } from "@/lib/auth0-mgmt";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
 import { isDevRole } from "@/lib/ai-role";
 import { isSuperAdmin, isPrivilegedRoleName } from "@/lib/access";
 import { getCurrentUserId } from "@/lib/current-user";
-import { refuse, requireSection } from "@/lib/route-guard";
+import { auth0Failure, refuse, requireSection } from "@/lib/route-guard";
 import { NextRequest, NextResponse } from "next/server";
 
 const isIdList = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string" && x !== "");
@@ -79,12 +81,16 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
     );
   }
 
-  if (safeAssign.length) {
-    await mgmt.users.roles.assign(userId, { roles: safeAssign });
+  if (safeAssign.length || safeRemove.length) {
+    try {
+      const headers = await actingHeaders(auth0);
+      if (safeAssign.length) await mgmt.users.roles.assign(userId, { roles: safeAssign }, { headers });
+      if (safeRemove.length) await mgmt.users.roles.delete(userId, { roles: safeRemove }, { headers });
+    } catch (err) {
+      return auth0Failure(err, "Failed to save");
+    } finally {
+      invalidateAuth0Cache();
+    }
   }
-  if (safeRemove.length) {
-    await mgmt.users.roles.delete(userId, { roles: safeRemove });
-  }
-  if (safeAssign.length || safeRemove.length) invalidateAuth0Cache();
   return NextResponse.json({ ok: true });
 }

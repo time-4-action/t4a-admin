@@ -11,6 +11,8 @@ let lookup = async (sub: string): Promise<{ email: string | null; roles: string[
   const mgmt = getMgmtClient();
   try {
     const [u, rolesRes] = await Promise.all([mgmt.users.get(sub), mgmt.users.roles.list(sub)]);
+    // A blocked person counts as not found, or they would go on through the agent.
+    if ((u as { blocked?: boolean }).blocked) return null;
     const email = (u as { email?: string }).email ?? null;
     const roles = (((rolesRes as { data?: unknown }).data ?? []) as { name?: string }[])
       .map((r) => r.name)
