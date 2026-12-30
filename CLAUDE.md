@@ -83,7 +83,12 @@ Auth0 Management API client: `lib/mgmt.ts` (singleton `ManagementClient`, lazy-i
 Creating a user emails nobody (`verify_email: false`). The New User page has a tick box for that; it calls
 `send-password-reset` after the user exists. Never send a mail from the create route.
 
-> **Note:** Auth0's `users.create` requires a `username` field for Username-Password-Authentication connections. Omitting it causes a 400 "Missing required property: username" error.
+**Blocking** (`PATCH /api/admin/users/[id]` with `{ blocked }`) is a super admin's, never for oneself. The list and the
+user page get `blocked` only for people the viewer may block. With our own login service the block ends the logins of
+now, with Auth0 it only refuses the next one: the user page says which. Deleting offers it first
+(`components/delete-user-info.tsx`).
+
+> **Note:** Auth0's `users.create` requires a `username` field for Username-Password-Authentication connections. Omitting it causes a 400 "Missing required property: username" error. Our own login service has no usernames, so the New User form asks for one only with Auth0.
 
 ### Data Sources
 
@@ -1214,7 +1219,7 @@ without them the route answers 503.
 
 | Route | Methods | Notes |
 |---|---|---|
-| `/users` | GET, POST | List all non-dev users with usage+limit; create a new user (requires `name`, `username`, `email`, `password`) |
+| `/users` | GET, POST | List all non-dev users with usage+limit; create a new user (requires `email` and `password`, with Auth0 also `username`) |
 | `/users/[id]` | GET, PATCH, DELETE | Single user detail, update, delete |
 | `/users/[id]/roles` | GET, PATCH | Get or update roles assigned to a user (PATCH accepts `{ assign: string[], remove: string[] }`) |
 | `/users/[id]/limit` | GET, POST, DELETE | Manage per-user spending limits |

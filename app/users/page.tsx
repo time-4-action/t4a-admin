@@ -9,6 +9,7 @@ import RoleDialog from "@/components/role-dialog";
 import AiAccessDialog from "@/components/ai-access-dialog";
 import EditUserDialog from "@/components/edit-user-dialog";
 import DeleteUserDialog from "@/components/delete-user-dialog";
+import { BlockedBadge } from "@/components/blocked-badge";
 import Link from "next/link";
 import { useCurrency } from "@/lib/currency-context";
 import { isAiRole } from "@/lib/ai-role";
@@ -224,9 +225,12 @@ async function toggleAiAccess(user: any) {
                           <div className="flex items-center gap-3">
                             <Avatar name={u.name ?? ""} email={u.email} picture={u.picture} />
                             <div className="min-w-0">
-                              <Link href={`/users/${u.id}`} className="text-[13px] font-medium text-foreground hover:underline block truncate leading-tight">
-                                {u.name}
-                              </Link>
+                              <div className="flex items-center gap-1.5">
+                                <Link href={`/users/${u.id}`} className="text-[13px] font-medium text-foreground hover:underline block truncate leading-tight">
+                                  {u.name}
+                                </Link>
+                                {u.blocked && <BlockedBadge />}
+                              </div>
                               <span className="text-[11px] text-muted-foreground block truncate leading-tight">{u.email}</span>
                             </div>
                           </div>

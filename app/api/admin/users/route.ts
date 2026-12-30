@@ -3,13 +3,14 @@ import { getMgmtClient } from "@/lib/mgmt";
 import { listAllUsers, getRolesByUserId } from "@/lib/auth0-mgmt";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
 import { isDevRole } from "@/lib/ai-role";
-import { canSee } from "@/lib/access";
+import { canSee, isSuperAdmin } from "@/lib/access";
+import { getCurrentUserId } from "@/lib/current-user";
 import { auth0Failure, refuse, requireSection } from "@/lib/route-guard";
 import { newUserFields } from "@/lib/user-fields";
 import { NextRequest, NextResponse } from "next/server";
 
 // The user list. The Users section gets everything; Assign Access only who the people are
-// and which roles they hold.
+// and which roles they hold. `blocked` is there for a super admin, for everyone they may block.
 export async function GET() {
   const caller = await requireSection("general", "access");
   if (caller instanceof NextResponse) return caller;
@@ -37,6 +38,9 @@ export async function GET() {
     for (const u of usage) usageMap[u.userId] = (usageMap[u.userId] ?? 0) + u.totalCostUsd;
     const limitMap = Object.fromEntries(limits.map((l) => [l.userId, l]));
 
+    const me = await getCurrentUserId();
+    const mayBlock = (id: string) => isSuperAdmin(caller) && id !== me;
+
     // Dev users are hidden from the list; derived from the same role map.
     const users = auth0Users
       .filter((u) => !(rolesByUser.get(u.user_id) ?? []).some(isDevRole))
@@ -48,6 +52,7 @@ export async function GET() {
         totalCostUsd: usageMap[u.user_id!] ?? 0,
         limit:        limitMap[u.user_id!] ?? null,
         roles:        rolesByUser.get(u.user_id) ?? [],
+        ...(mayBlock(u.user_id) && { blocked: u.blocked === true }),
       }));
 
     return NextResponse.json(users, chat ? undefined : { headers: { "x-chat-data": "unavailable" } });

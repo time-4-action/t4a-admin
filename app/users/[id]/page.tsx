@@ -1,8 +1,10 @@
 import { chatOrNull, countConversations, listLimits, listUsage } from "@/lib/chat-db";
 import { ChatUnavailableNotice } from "@/components/chat-unavailable";
 import { getMgmtClient } from "@/lib/mgmt";
-import { getCurrentRoles } from "@/lib/current-user";
-import { canSee } from "@/lib/access";
+import { getCurrentRoles, getCurrentUserId } from "@/lib/current-user";
+import { canSee, isSuperAdmin } from "@/lib/access";
+import { loginServiceHost } from "@/lib/login-check";
+import { BlockedBadge } from "@/components/blocked-badge";
 import { canImpersonateUser } from "@/lib/portal-impersonation";
 import { isDevRole, isAiRole } from "@/lib/ai-role";
 import { UserDetailStats, UserUsageTable, UserDetailSidebar, UserConversations } from "./user-detail-client";
@@ -29,18 +31,21 @@ function RoleBadge({ name }: { name: string }) {
   );
 }
 
-export default async function UserDetailPage({ params }: { params: Promise<{ id: string }> }) {
+export default async function UserDetailPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ block?: string }> }) {
   const { id: rawId } = await params;
   const id = decodeURIComponent(rawId);
   const mgmt = getMgmtClient();
 
-  const [auth0User, chat, userRolesRes, allRolesRes, viewerRoles] = await Promise.all([
+  const [auth0User, chat, userRolesRes, allRolesRes, viewerRoles, viewerId] = await Promise.all([
     mgmt.users.get(id),
     chatOrNull(Promise.all([listUsage(id), listLimits(id), countConversations({ userId: id })])),
     mgmt.users.roles.list(id),
     mgmt.roles.list(),
     getCurrentRoles(),
+    getCurrentUserId(),
   ]);
+  // Blocking is a super admin's, and never oneself (the API enforces it too).
+  const blocked = isSuperAdmin(viewerRoles) && viewerId !== id ? auth0User.blocked === true : undefined;
   const [usageDocs, [limitDoc], convCount] = chat ?? [[], [], 0];
   // "View portal as this user" is super-admin only (the API enforces it too).
   const canViewAs = canImpersonateUser(viewerRoles);
@@ -113,6 +118,7 @@ export default async function UserDetailPage({ params }: { params: Promise<{ id:
                 <h1 className="font-display text-2xl md:text-3xl font-medium text-foreground tracking-tight leading-none truncate">
                   {auth0User.name}
                 </h1>
+                {blocked && <div className="mt-2"><BlockedBadge /></div>}
                 <p className="text-[13px] text-muted-foreground mt-0.5 truncate">{auth0User.email}</p>
                 {currentRoles.length > 0 && (
                   <div className="flex flex-wrap gap-1.5 mt-3">
@@ -164,6 +170,9 @@ export default async function UserDetailPage({ params }: { params: Promise<{ id:
             currentRoles={currentRoles}
             canViewAs={canViewAs}
             canAssign={canSee(viewerRoles, "access")}
+            blocked={blocked}
+            blockEndsLogins={loginServiceHost() !== null}
+            askBlock={(await searchParams).block === "1"}
           />
         </aside>
       </div>

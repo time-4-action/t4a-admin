@@ -299,6 +299,27 @@ describe.each([
       expect(changed()).toBe(1);
     });
 
+    it("block and unblock: a super admin, anyone but themselves, and nobody is emailed", async () => {
+      person("me", "admin");
+      for (const target of [PLAIN, KEEPER, BOSS]) for (const blocked of [true, false]) {
+        h.calls.length = 0;
+        expect((await call(["admin"], "PATCH", target, { blocked })).status).toBe(200);
+        expect(h.calls).toEqual([`PATCH ${decodeURIComponent(target).replace("/api/admin", "/api/v2")} ${JSON.stringify({ blocked })}`]);
+      }
+      h.calls.length = 0;
+      expect(await call(["admin"], "PATCH", ME, { blocked: true })).toEqual({ status: 400, body: { error: "You can't block yourself." } });
+      for (const r of ["access-admin", "ai-admin", "user-admin", "warranty-admin"]) expect((await call([r], "PATCH", PLAIN, { blocked: true })).status, r).toBe(403);
+      expect(changed()).toBe(0);
+    });
+
+    it("the list says who is blocked to a super admin only, and not about themselves", async () => {
+      person("me", "admin");
+      h.users.get("auth0|plain")!.blocked = true;
+      const list = async (roles: string[]) => Object.fromEntries((await call(roles, "GET", U)).body.map((u: any) => [u.id, u.blocked]));
+      expect(await list(["admin"])).toMatchObject({ "auth0|plain": true, "auth0|boss": false, "auth0|me": undefined });
+      for (const r of ["user-admin", "access-admin"]) expect(new Set(Object.values(await list([r]))), r).toEqual(new Set([undefined]));
+    });
+
     it("one's own account is no exception", async () => {
       person("me", "user-admin");
       expect((await call(["user-admin"], "PATCH", ME, { email: "other@example.com" })).status).toBe(403);

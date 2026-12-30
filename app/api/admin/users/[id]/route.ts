@@ -4,6 +4,7 @@ import { auth0 } from "@/lib/auth";
 import { getMgmtClient } from "@/lib/mgmt";
 import { invalidateAuth0Cache } from "@/lib/auth0-cache";
 import { isSuperAdmin } from "@/lib/access";
+import { getCurrentUserId } from "@/lib/current-user";
 import { auth0Failure, isAdminUser, refuse, requireSection } from "@/lib/route-guard";
 import { userChanges } from "@/lib/user-fields";
 import { NextRequest, NextResponse } from "next/server";
@@ -32,7 +33,8 @@ async function getMgmtToken(): Promise<string> {
 }
 
 // Change a user: { name?, email?, picture? }, and for a super admin also { password?,
-// blocked? }. The email of someone with an admin role is a super admin's to change.
+// blocked? }. A blocked person can't log in and keeps everything; nobody blocks themselves,
+// and nobody is emailed. The email of someone with an admin role is a super admin's to change.
 export async function PATCH(req: NextRequest) {
   const caller = await requireSection("general");
   if (caller instanceof NextResponse) return caller;
@@ -58,6 +60,7 @@ export async function PATCH(req: NextRequest) {
       }
     }
   }
+  if (payload.blocked === true && userId === (await getCurrentUserId())) return refuse("You can't block yourself.", 400);
   if (Object.keys(payload).length === 0) return NextResponse.json({ ok: true });
 
   const domain = process.env.AUTH0_ISSUER_BASE_URL!;
