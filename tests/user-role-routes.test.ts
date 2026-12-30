@@ -20,6 +20,7 @@ const h = vi.hoisted(() => ({
   active: true as boolean | number,
   checks: 0,
   renewed: 0,
+  sid: "",
   down: false,
 }));
 
@@ -30,8 +31,10 @@ vi.mock("@auth0/nextjs-auth0/server", async () => {
       async getSession() { return h.session; }
       async getAccessToken() {
         h.renewed++;
-        h.session = loginSession(h.sessionRoles, 0);
+        h.sid = (h.session as ReturnType<typeof loginSession>).internal.sid;
+        h.session = { ...loginSession(h.sessionRoles, 0), internal: { sid: h.sid } };
       }
+      async updateSession(s: unknown) { h.session = s; }
       async middleware() { return NextResponse.next(); }
     },
   };
@@ -107,7 +110,7 @@ let logins = 0;
 function loginSession(roles: string[], age: number) {
   h.sessionRoles = roles;
   const claims = Buffer.from(JSON.stringify({ [ROLE_CLAIM]: roles, iat: Math.floor(Date.now() / 1000) - age, jti: ++logins })).toString("base64url");
-  return { user: { sub: "auth0|me", email: "me@example.com" }, tokenSet: { idToken: `x.${claims}.x` } };
+  return { user: { sub: "auth0|me", email: "me@example.com" }, tokenSet: { idToken: `x.${claims}.x` }, internal: { sid: `login-${logins}` } };
 }
 const idToken = () => (h.session as ReturnType<typeof loginSession>).tokenSet.idToken;
 
@@ -488,6 +491,21 @@ describe("the super admin's login goes along with a change", () => {
     h.sent.length = h.renewed = 0;
     expect((await changeAfter(600, change)).status).toBeLessThan(300);
     expect([h.sent, h.renewed]).toEqual([[{}], 0]);
+  });
+
+  it("an older cookie written back by a page does not lose the renewed login", async () => {
+    useLogin("login service");
+    const change = CHANGES[0];
+    await changeAfter(600, change);
+    const renewed = idToken();
+    // The page's answer came last: the browser holds the login from before again.
+    const old = loginSession(["admin"], 600);
+    h.session = { ...old, internal: { sid: h.sid } };
+    const hit = matchRoute(change[1])!;
+    const res = await hit.route.mod.PATCH!(new NextRequest(`http://admin.test${change[1]}`, { method: "PATCH", body: JSON.stringify(change[2]) }), { params: Promise.resolve(hit.params) });
+    expect(res.status).toBe(200);
+    expect(h.sent.at(-1)).toEqual({ "x-acting-token": renewed });
+    expect([idToken(), h.renewed]).toEqual([renewed, 1]);
   });
 
   it.each(CHANGES)("%s %s: a refusal says what to do", async (...change) => {
